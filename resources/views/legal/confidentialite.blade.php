@@ -32,6 +32,8 @@
                         <li>informations d’entreprise saisies par l’utilisateur ;</li>
                         <li>données relatives aux clients créés dans l’application ;</li>
                         <li>données nécessaires à la création de devis et factures ;</li>
+                        <li>informations relatives aux achats et règlements suivis dans le compte ;</li>
+                        <li>IBAN et BIC de l’entreprise, si l’utilisateur les renseigne pour ses documents ;</li>
                         <li>données liées à l’abonnement et aux paiements.</li>
                     </ul>
                 </section>
@@ -52,9 +54,10 @@
                 <section>
                     <h2 class="text-lg font-semibold text-slate-900">Paiements</h2>
                     <p class="mt-2">
-                        Les paiements et abonnements sont gérés par Stripe. SimpleDevis ne stocke
-                        pas les données bancaires des utilisateurs. Les informations de paiement sont
-                        traitées par Stripe selon ses propres conditions et politiques de confidentialité.
+                        Les paiements de l’abonnement sont gérés par Stripe. Les coordonnées de carte
+                        saisies pour régler l’abonnement sont traitées par Stripe. SimpleDevis conserve
+                        les informations nécessaires au suivi de l’abonnement et les coordonnées
+                        de paiement que vous renseignez dans votre fiche entreprise.
                     </p>
                 </section>
 
@@ -98,6 +101,15 @@
                     </p>
                     <p class="mt-2">
                         Pour exercer vos droits, contactez : <strong>simpledevisonline@gmail.com</strong>.
+                    </p>
+                    <p class="mt-2">
+                        Depuis votre profil, vous pouvez télécharger au format JSON les données de vos contacts,
+                        devis, factures et règlements. Les PDF et originaux disponibles se téléchargent
+                        depuis leurs fiches. Si la fermeture du compte est bloquée, vous pouvez nous contacter
+                        pour examiner votre demande.
+                    </p>
+                    <p class="mt-2">
+                        Vous pouvez également <a class="font-medium text-indigo-600 underline" href="https://www.cnil.fr/fr/adresser-une-plainte">adresser une réclamation à la CNIL</a>.
                     </p>
                 </section>
 

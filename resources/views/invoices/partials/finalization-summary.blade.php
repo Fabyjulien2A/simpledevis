@@ -64,6 +64,9 @@
         'Vérification indisponible' => 'bg-slate-100 text-slate-700',
     ];
     $readableMessage = static function (array $blocker): string {
+        if (in_array($blocker['field'], ['document_kind', 'type_code', 'currency_code'], true) && $blocker['category'] === 'unsupported') {
+            return 'Ce type de facture ou cette devise ne sont pas pris en charge dans le parcours électronique.';
+        }
         foreach (['seller' => 'de votre entreprise', 'buyer' => 'du client'] as $party => $label) {
             foreach (['address' => 'l’adresse', 'postal_code' => 'le code postal', 'city' => 'la ville', 'country_code' => 'le pays', 'siret' => 'le SIRET'] as $field => $name) {
                 if ($blocker['code'] === $party.'.'.$field.'.missing') {
@@ -122,6 +125,29 @@
     };
 @endphp
 <section data-profile-compatible="{{ $summary['profileCompatible'] ? 'true' : 'false' }}" class="rounded-2xl border border-indigo-200 bg-white p-4 sm:p-6 space-y-4" aria-label="Récapitulatif avant finalisation électronique">
+    @if($summary['showBillingDecision'] ?? false)
+        @php($decision = $summary['billingDecision'])
+        <div data-billing-decision="{{ $decision }}" class="space-y-2">
+            <h3 class="font-semibold text-gray-900">{{ match (true) {
+                ($invoice->billing_mode ?? null) === \App\Models\Invoice::BILLING_PDF => 'Facture PDF classique choisie',
+                $decision === 'electronic' => 'Facturation électronique B2B France',
+                $decision === 'classic' => 'Facture classique · e-reporting à vérifier',
+                $decision === 'unsupported' => 'Cas actuellement non pris en charge',
+                default => 'Informations à compléter',
+            } }}</h3>
+            <p class="text-sm text-gray-600">{{ match ($decision) {
+                'electronic' => 'La facture peut être qualifiée localement. Sa préparation et son envoi se font séparément.',
+                'classic' => 'Vous pouvez créer la facture PDF. Vérifiez ensuite si l’opération doit être déclarée via l’e-reporting.',
+                'unsupported' => 'Le parcours électronique disponible ne couvre pas ce cas. Le PDF classique reste possible.',
+                default => !$client ? 'Choisissez un client pour déterminer le type de facturation.'
+                    : 'Complétez le type d’opération ou les informations indiquées ci-dessous. Vous pouvez enregistrer un brouillon.',
+            } }}</p>
+            @if($decision === 'classic' && !app()->environment('sandbox'))
+                <a class="text-sm font-medium text-indigo-700 underline" href="{{ route('electronic-invoicing.reporting.show') }}" target="_blank" rel="noopener">Vérifier si l’e-reporting s’applique (nouvel onglet)</a>
+            @endif
+        </div>
+    @endif
+    @if(!($summary['showBillingDecision'] ?? false) || in_array($summary['billingDecision'], ['information', 'unsupported'], true))
     <h3 class="text-lg font-semibold text-gray-900">Récapitulatif avant finalisation électronique</h3>
     <p class="text-sm text-gray-600">Ces prérequis concernent le profil électronique uniquement. Une facture PDF classique reste possible avec « Sans qualification électronique ».</p>
     <p class="text-sm text-gray-600">Consultez les détails si nécessaire. « Complet » concerne les informations contrôlées ici et ne signifie pas que la facture est prête à être envoyée.</p>
@@ -179,4 +205,5 @@
             </div>
         </details>
     </div>
+    @endif
 </section>

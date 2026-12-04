@@ -15,14 +15,10 @@
             </p>
 
             <div class="mt-8">
-                <p class="text-lg font-semibold text-indigo-600">
+                <a href="mailto:contact@simpledevis.online" class="break-all text-lg font-semibold text-indigo-700 underline">
                     contact@simpledevis.online
-                </p>
+                </a>
             </div>
-
-            <p class="mt-6 text-sm text-gray-500">
-                Nous répondons généralement sous 24h.
-            </p>
 
         </div>
     </div>

@@ -86,7 +86,7 @@ class InvoiceLinePreparationService
             $code = $code === '' ? null : $code;
             $reason = $reason === '' ? null : $reason;
 
-            if ($category === 'S' && ! in_array((string) $rate->stripTrailingZeros(), ['20', '10', '5.5', '2.1'], true)) {
+            if ($category === 'S' && ! in_array((string) $rate->strippedOfTrailingZeros(), ['20', '10', '5.5', '2.1'], true)) {
                 $errors["items.$index.tva_rate"] = 'Pour la catégorie S, choisissez un taux de 20, 10, 5.5 ou 2.1 %.';
             } elseif ($category !== 'S' && ! $rate->isZero()) {
                 $errors["items.$index.tva_rate"] = 'Les catégories E et Z exigent un taux nul.';

@@ -31,7 +31,10 @@ use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\PendingRequest;
 use Saloon\Http\Response;
 use Saloon\Http\Senders\GuzzleSender;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
+
+uses(IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Config::setSenderResolver(fn () => new class extends GuzzleSender
@@ -43,7 +46,6 @@ beforeEach(function () {
     });
     expect(config('database.default'))->toBe('sqlite')->and(config('database.connections.sqlite.database'))->toBe(':memory:');
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Storage::fake('invoice_cii');
     config(['services.superpdp.environment' => 'sandbox', 'services.superpdp.client_id' => 'preparation-client',
         'services.superpdp.api_url' => SandboxEmissionAuthorization::API_URL,
@@ -122,13 +124,10 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     Http::assertNothingSent();
     expect(Storage::disk('invoice_cii')->allFiles('v1/validated'))->toBe([])->and(ElectronicInvoice::count())->toBe(0)
         ->and(config('superpdp_emission.sandbox_enabled'))->toBeFalse()->and(config('superpdp_emission.authorization'))->toBeNull();
     MockClient::destroyGlobal();
-    Config::allowStrayRequests();
 });
 
 it('keeps real API preparation closed independently of the closed emission transport', function () {

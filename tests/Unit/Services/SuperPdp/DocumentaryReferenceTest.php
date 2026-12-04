@@ -21,10 +21,11 @@ use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\Senders\GuzzleSender;
 use Symfony\Component\Process\Process;
 use Tests\Support\CapturedSandboxCii;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     if (! defined('SIMPLEDEVIS_DOCUMENTARY_OFFLINE_TEST')) {
@@ -52,7 +53,6 @@ beforeEach(function () {
         DB::extend($driver, fn () => throw new RuntimeException('SQL forbidden.'));
     }
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(fn () => new class extends GuzzleSender
     {
         protected function defaultHandlerStack(): HandlerStack
@@ -110,8 +110,6 @@ afterEach(function () {
     expect([$this->user->getAttributes(), $this->company->getAttributes(), $this->connection->getAttributes()])->toBe($this->before);
     Model::setConnectionResolver($this->resolver);
     Carbon::setTestNow();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     Http::assertNothingSent();
     // Only this random test-owned temporary directory can be removed.
     $real = realpath($this->root);

@@ -26,9 +26,11 @@ final class SandboxEmissionFactory
         HttpEmission::assertSandboxRuntime();
         // Time-sensitive document/OAuth/approval checks run inside the engine's
         // claim transaction, so a local refusal can be durably recorded.
+        $authorization = $this->authorization->forHttp($actor, $invoice);
+        $prerequisites = $this->prerequisites->withAuthorization($authorization);
         $transport = new SandboxSdkEmissionTransport($actor->id, $invoice->id, $reference,
-            $this->authorization, $this->prerequisites, true, $confirmation);
+            $authorization, $prerequisites, true, $confirmation);
 
-        return new OutgoingEmission($this->prerequisites, $transport);
+        return new OutgoingEmission($prerequisites, $transport);
     }
 }

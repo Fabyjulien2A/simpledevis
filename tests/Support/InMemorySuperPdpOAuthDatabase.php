@@ -16,6 +16,8 @@ final class InMemorySuperPdpOAuthDatabase extends Connection
 
     public array $transactionAttempts = [];
 
+    private array $oauthLocks = [];
+
     public function __construct()
     {
         parent::__construct(static fn () => throw new LogicException('SQL forbidden'));
@@ -36,11 +38,13 @@ final class InMemorySuperPdpOAuthDatabase extends Connection
 
     public function selectOne($query, $bindings = [], $useReadPdo = true)
     {
-        if ($query !== 'SELECT DATABASE() AS selected_database') {
-            throw new LogicException('SQL forbidden');
-        }
-
-        return (object) ['selected_database' => 'fabyjulien_simpledevis_test'];
+        return match ($query) {
+            'SELECT DATABASE() AS selected_database' => (object) ['selected_database' => 'fabyjulien_simpledevis_test'],
+            'SELECT GET_LOCK(?, 0) AS acquired' => (object) ['acquired' => $this->oauthLocks[$bindings[0]] = 1],
+            'SELECT IS_USED_LOCK(?) AS holder' => (object) ['holder' => $this->oauthLocks[$bindings[0]] ?? null],
+            'SELECT RELEASE_LOCK(?) AS released' => (object) ['released' => $this->oauthLocks[$bindings[0]] = null],
+            default => throw new LogicException('SQL forbidden'),
+        };
     }
 
     public function query()

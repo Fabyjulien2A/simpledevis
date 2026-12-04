@@ -9,7 +9,6 @@ use Illuminate\Database\ConnectionResolver;
 use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -50,7 +49,6 @@ it('refuses foreign missing or malformed recipient company IDs before entering a
     if ($present) {
         $detail['company_id'] = $id;
     }
-    DB::shouldReceive('transaction')->never();
     expect(fn () => (new ReflectionMethod(SuperPdpInvoiceService::class, 'storeInvoice'))
         ->invoke($this->service, $this->connection, $detail))
         ->toThrow(RuntimeException::class, 'ne correspond pas à l’entreprise de la connexion OAuth');
@@ -64,7 +62,6 @@ it('refuses foreign missing or malformed recipient company IDs before entering a
 ]);
 
 it('retains the direction guard even when the remote company matches', function () {
-    DB::shouldReceive('transaction')->never();
     expect(fn () => (new ReflectionMethod(SuperPdpInvoiceService::class, 'storeInvoice'))
         ->invoke($this->service, $this->connection, ['id' => 2077789, 'company_id' => 901, 'direction' => 'out']))
         ->toThrow(RuntimeException::class, 'Seules les factures entrantes');
@@ -72,7 +69,12 @@ it('retains the direction guard even when the remote company matches', function 
 
 it('allows the matching remote company to reach the existing import transaction', function () {
     // Stop at the transaction boundary: no SQL, schema, model save or migration.
-    DB::shouldReceive('transaction')->once()->andThrow(new DomainException('Approved import boundary reached.'));
+    $database = Mockery::mock(Connection::class);
+    $database->shouldReceive('transaction')->once()->with(Mockery::type(Closure::class))
+        ->andThrow(new DomainException('Approved import boundary reached.'));
+    $resolver = new ConnectionResolver(['offline' => $database]);
+    $resolver->setDefaultConnection('offline');
+    Model::setConnectionResolver($resolver);
     expect(fn () => (new ReflectionMethod(SuperPdpInvoiceService::class, 'storeInvoice'))
         ->invoke($this->service, $this->connection, ['id' => 2077791, 'company_id' => 901, 'direction' => 'in']))
         ->toThrow(DomainException::class, 'Approved import boundary reached.');

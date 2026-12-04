@@ -40,9 +40,11 @@ final class SandboxCiiPreparationGateway
         private readonly string $sourceHash,
         private readonly string $verificationReference,
         ?array $responses,
+        private readonly ?CiiWebPreparationAuthorization $authorization,
+        private readonly bool $production = false,
     ) {
         if ($responses !== null) {
-            if (! app()->environment('testing')) {
+            if (! app()->environment('testing') || $authorization !== null) {
                 throw new RuntimeException('Preparation mocks are restricted to testing.');
             }
             foreach ($responses as $request => $response) {
@@ -91,11 +93,12 @@ final class SandboxCiiPreparationGateway
         return new SandboxScenarioCiiGateway($context, $company, $connection, $scenario, $authorizeNetwork, $responses);
     }
 
-    public static function forInvoice(User $actor, Invoice $invoice, string $sourceHash, string $verificationReference, ?array $responses = null): self
+    public static function forInvoice(User $actor, Invoice $invoice, string $sourceHash, string $verificationReference,
+        ?array $responses = null, ?CiiWebPreparationAuthorization $authorization = null): self
     {
         $stored = $invoice->newQuery()->findOrFail($invoice->id);
         abort_unless($actor->exists && $stored->user_id === $actor->id, 403);
-        $gateway = new self($actor->id, $stored->id, $sourceHash, $verificationReference, $responses);
+        $gateway = new self($actor->id, $stored->id, $sourceHash, $verificationReference, $responses, $authorization);
         $gateway->context();
 
         return $gateway;
@@ -114,24 +117,66 @@ final class SandboxCiiPreparationGateway
         return $this->mock === null ? 'api' : 'simulation';
     }
 
+    public static function forProduction(User $actor, Invoice $invoice, string $sourceHash, string $verificationReference,
+        ?array $responses = null): self
+    {
+        abort_unless($actor->exists && auth()->id() === $actor->id && $invoice->user_id === $actor->id, 403);
+        $gateway = new self($actor->id, $invoice->id, $sourceHash, $verificationReference, $responses, null, true);
+        $gateway->context();
+
+        return $gateway;
+    }
+
+    public function usesProduction(): bool
+    {
+        return $this->production;
+    }
+
     public function context(): SuperPdpConnection
     {
         $guards = app(CiiPreparationGuards::class);
+        if ($this->production) {
+            $invoice = Invoice::findOrFail($this->invoiceId);
+            $owner = auth()->user();
+            abort_unless($owner?->id === $this->userId && $invoice->user_id === $this->userId && $invoice->isIssued(), 403);
+            $connection = $guards->productionConnection($invoice);
+            $data = app(InvoiceExportDataBuilder::class)->buildElectronic($invoice);
+            if (CiiPreparationEvidence::hash($data) !== $this->sourceHash
+                || ! app(SuperPdpEmissionEligibilityDiagnostic::class)->diagnose($invoice)['local_checks_passed']
+                || ! app(CiiPreparationEvidence::class)->assessProduction($owner, $invoice, $data, $connection, $this->verificationReference)['live']) {
+                throw new RuntimeException('Les preuves de préparation de la facture ne sont plus valides.');
+            }
+
+            return $connection;
+        }
         $client = $guards->configuration();
         $invoice = Invoice::findOrFail($this->invoiceId);
         abort_unless($invoice->user_id === $this->userId && $invoice->isIssued(), 403);
         $company = Company::where('user_id', $this->userId)->firstOrFail();
-        $connection = $company->superPdpConnection()->firstOrFail();
+        $connection = $this->authorization === null
+            ? $company->superPdpConnection()->firstOrFail()
+            : app(SandboxEvidenceReader::class)->connection($this->userId);
         $guards->connection($connection, $client);
         $data = app(InvoiceExportDataBuilder::class)->buildElectronic($invoice);
         if (CiiPreparationEvidence::hash($data) !== $this->sourceHash
             || ! app(SuperPdpEmissionEligibilityDiagnostic::class)->diagnose($invoice)['local_checks_passed']) {
             throw new RuntimeException('Historical invoice changed or is incomplete.');
         }
-        $evidence = app(CiiPreparationEvidence::class)->assess(User::findOrFail($this->userId), $invoice, $data, $connection, $this->verificationReference);
-        if ($this->mock === null) {
-            $guards->authorization($this->userId, $this->invoiceId, $this->sourceHash,
-                $this->verificationReference, $connection, $client, $evidence['live']);
+        $evidence = app(CiiPreparationEvidence::class);
+        $owner = User::findOrFail($this->userId);
+        if ($this->authorization !== null) {
+            $payload = app(SuperPdpInvoicePayloadBuilder::class)->buildFromData($data);
+            $report = $evidence->latestSandbox($owner, $invoice, $data, $payload, $connection);
+            $this->authorization->assertCurrent($invoice, $data, $payload, $connection, $report);
+            if ($report['audit_reference'] !== $this->verificationReference) {
+                throw new RuntimeException('Preparation evidence changed.');
+            }
+        } else {
+            $proofs = $evidence->assess($owner, $invoice, $data, $connection, $this->verificationReference);
+            if ($this->mock === null) {
+                $guards->authorization($this->userId, $this->invoiceId, $this->sourceHash,
+                    $this->verificationReference, $connection, $client, $proofs['live']);
+            }
         }
 
         return $connection;
@@ -139,6 +184,7 @@ final class SandboxCiiPreparationGateway
 
     public function convert(array $payload): VerificationObservation
     {
+        $this->authorization?->assertOperation(null);
         $this->context();
         if (CiiPreparationEvidence::hash($payload) !== CiiPreparationEvidence::hash(app(SuperPdpInvoicePayloadBuilder::class)->build(Invoice::findOrFail($this->invoiceId)))) {
             throw new RuntimeException('Only the frozen historical payload may be converted.');
@@ -156,6 +202,7 @@ final class SandboxCiiPreparationGateway
 
     public function validate(string $xml): VerificationObservation
     {
+        $this->authorization?->assertOperation(hash('sha256', $xml));
         $this->context();
         $invoice = Invoice::findOrFail($this->invoiceId);
         $payload = app(SuperPdpInvoicePayloadBuilder::class)->build($invoice);

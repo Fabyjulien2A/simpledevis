@@ -227,7 +227,7 @@ final class InvoiceCiiPreparation
             }
             $phase = 'private_storage';
             $failureStage = 'private_storage';
-            $artifact = $this->archive->storeProduced($actor, $fresh, $conversion, $validation, $verificationReference);
+            $artifact = $this->archive->storeProduced($actor, $fresh, $conversion, $validation, $verificationReference, $gateway->usesProduction());
             $registry->complete($actor, $fresh, $claim, $artifact);
             $claim = null;
             $result['artifact'] = $artifact;

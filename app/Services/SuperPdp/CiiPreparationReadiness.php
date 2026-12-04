@@ -25,6 +25,36 @@ final class CiiPreparationReadiness
         $stored = $invoice->newQuery()->findOrFail($invoice->getKey());
         abort_unless($stored->user_id === $actor->id, 403);
         abort_unless($stored->isIssued(), 404);
+        if ($this->guards->productionContext($stored)) {
+            $documents = array_column($documentaryPreparation['blockers'], 'message');
+            $oauth = $evidence = [];
+            $connection = null;
+            try {
+                $connection = $this->guards->productionConnection($stored);
+            } catch (Throwable) {
+                $oauth[] = 'Vérifiez la connexion de votre entreprise à SUPER PDP.';
+            }
+            if ($connection !== null && $documents === []) {
+                try {
+                    $this->evidence->latestProduction($actor, $stored, $this->source->buildElectronic($stored), $connection);
+                } catch (Throwable) {
+                    $evidence[] = 'Vérifiez les parties pour obtenir des preuves récentes.';
+                }
+            } else {
+                $evidence[] = 'Les preuves nécessitent une connexion active et des données figées complètes.';
+            }
+
+            return [
+                'groups' => [
+                    'documents' => ['label' => 'Données documentaires figées', 'messages' => $documents, 'passed' => $documents === []],
+                    'oauth' => ['label' => 'Connexion OAuth', 'messages' => $oauth, 'passed' => $oauth === []],
+                    'evidence' => ['label' => 'Preuves vendeur et destinataire', 'messages' => $evidence, 'passed' => $evidence === []],
+                ],
+                'web_preparation_enabled' => true, 'can_prepare' => $documents === [] && $oauth === [] && $evidence === [],
+                'production' => true, 'source_sha256' => null, 'verification_reference' => null,
+                'cii_produced' => false, 'validation_performed' => false, 'emission_allowed' => false,
+            ];
+        }
         $groups = [
             'documents' => ['label' => 'Données documentaires figées',
                 'messages' => array_column($documentaryPreparation['blockers'], 'message')],
@@ -68,16 +98,24 @@ final class CiiPreparationReadiness
             }
         }
 
-        // No caller-supplied reference and no inference from the destination-only report.
-        $reference = config('superpdp_preparation.authorization.verification_reference');
+        $ownerAuthorization = $this->guards->usesOwnerAuthorization($stored);
+        // The owner flow selects its private report independently of any existing approval.
+        $reference = $ownerAuthorization ? null : config('superpdp_preparation.authorization.verification_reference');
         $liveEvidence = false;
-        if (! is_string($reference) || $reference === '') {
+        if (! $ownerAuthorization && (! is_string($reference) || $reference === '')) {
             $groups['evidence']['messages'][] = 'Aucun bilan complet vendeur/destinataire n’est sélectionné par l’autorisation de préparation. Le contrôle de destination seul ne suffit pas.';
         } elseif ($data === null || ! $connectionQualified) {
             $groups['evidence']['messages'][] = 'Le bilan vendeur/destinataire ne peut pas être qualifié avant la validation des données figées et du contexte OAuth.';
         } else {
             try {
-                $liveEvidence = $this->evidence->assess($actor, $stored, $data, $connection, $reference)['live'];
+                if ($ownerAuthorization) {
+                    $report = $this->evidence->latestSandbox($actor, $stored, $data,
+                        $documentaryPreparation['prepared_data']['document'], $connection);
+                    $reference = $report['audit_reference'];
+                    $liveEvidence = true;
+                } else {
+                    $liveEvidence = $this->evidence->assess($actor, $stored, $data, $connection, $reference)['live'];
+                }
                 if (! $liveEvidence) {
                     $groups['evidence']['messages'][] = 'Le bilan contient des preuves simulées ou en cache ; des preuves réelles sont requises pour une préparation distante.';
                 }
@@ -86,34 +124,45 @@ final class CiiPreparationReadiness
                     'Fresh party evidence required (maximum 15 minutes).' => 'Une preuve vendeur/destinataire est expirée ou son horodatage est invalide. La fraîcheur maximale exigée est de quinze minutes.',
                     'Complete matching party evidence required.' => 'Le bilan doit contenir des preuves qualifiées et cohérentes pour l’identité du vendeur, sa session et la destination de l’acheteur.',
                     'Party evidence does not match the historical invoice or sandbox company.' => 'Le bilan ne correspond pas aux données figées, à la connexion sandbox ou à la facture, ou son résultat est en échec.',
+                    'Aucun rapport sandbox complet ne correspond à cette facture figée.' => 'Vérifiez les parties sandbox pour obtenir un rapport complet correspondant à cette facture.',
                     default => 'Le bilan privé vendeur/destinataire est absent, illisible ou non autorisé pour cette facture.',
                 };
             }
         }
 
-        try {
-            $this->guards->activation();
-            if ($data === null || ! $connectionQualified || ! is_string($reference) || $reference === '') {
-                $groups['authorization']['messages'][] = 'L’autorisation ne peut pas être qualifiée tant que les données figées, la connexion OAuth et la référence des preuves ne sont pas disponibles.';
-            } else {
-                $this->guards->authorization($actor->id, $stored->id, CiiPreparationEvidence::hash($data),
-                    $reference, $connection, $client, $liveEvidence);
+        $webEnabled = false;
+        if ($ownerAuthorization) {
+            try {
+                $this->guards->ownerWebActivation();
+                app(SandboxEvidenceReader::class)->assertDatabase($stored->getConnection());
+                $webEnabled = true;
+            } catch (Throwable) {
+                $groups['authorization']['messages'][] = 'La préparation CII depuis ce compte est fermée dans le sandbox local.';
             }
-        } catch (RuntimeException $exception) {
-            $groups['authorization']['messages'][] = $exception->getMessage();
+        } else {
+            try {
+                $this->guards->activation();
+                if ($data === null || ! $connectionQualified || ! is_string($reference) || $reference === '') {
+                    $groups['authorization']['messages'][] = 'L’autorisation ne peut pas être qualifiée tant que les données figées, la connexion OAuth et la référence des preuves ne sont pas disponibles.';
+                } else {
+                    $this->guards->authorization($actor->id, $stored->id, CiiPreparationEvidence::hash($data),
+                        $reference, $connection, $client, $liveEvidence);
+                }
+            } catch (RuntimeException $exception) {
+                $groups['authorization']['messages'][] = $exception->getMessage();
+            }
+            try {
+                $this->guards->webActivation();
+                $webEnabled = true;
+            } catch (RuntimeException) {
+                // The view remains readable even when the HTTP operation is closed.
+            }
         }
         foreach ($groups as &$group) {
             $group['passed'] = $group['messages'] === [];
         }
         unset($group);
 
-        $webEnabled = false;
-        try {
-            $this->guards->webActivation();
-            $webEnabled = true;
-        } catch (RuntimeException) {
-            // The view remains readable even when the HTTP operation is closed.
-        }
         $canPrepare = $webEnabled && $data !== null && $connectionQualified && $liveEvidence
             && ! in_array(false, array_column($groups, 'passed'), true);
 

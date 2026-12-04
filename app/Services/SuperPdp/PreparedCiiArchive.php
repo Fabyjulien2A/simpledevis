@@ -51,9 +51,9 @@ class PreparedCiiArchive
     public function storeProduced(User $actor, Invoice $invoice,
         VerificationObservation $conversion,
         ?VerificationObservation $validation,
-        string $verificationReference): array
+        string $verificationReference, bool $production = false): array
     {
-        return $invoice->getConnection()->transaction(function () use ($actor, $invoice, $conversion, $validation, $verificationReference) {
+        return $invoice->getConnection()->transaction(function () use ($actor, $invoice, $conversion, $validation, $verificationReference, $production) {
             User::on($invoice->getConnectionName())->whereKey($actor->id)->lockForUpdate()->firstOrFail();
             $locked = $invoice->newQuery()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
             $stored = $this->owned($actor, $locked);
@@ -75,8 +75,13 @@ class PreparedCiiArchive
             $evidenceService->fresh($conversion->observedAt);
             $company = Company::on($invoice->getConnectionName())->where('user_id', $actor->id)->firstOrFail();
             $connection = $company->superPdpConnection()->firstOrFail();
-            $connection->assertOAuthContext('sandbox', (string) config('services.superpdp.client_id'), Emission\SandboxEmissionAuthorization::API_URL);
-            $proofs = $evidenceService->assess($actor, $stored, $data, $connection, $verificationReference);
+            if ($production) {
+                $connection = app(CiiPreparationGuards::class)->productionConnection($stored);
+                $proofs = $evidenceService->assessProduction($actor, $stored, $data, $connection, $verificationReference);
+            } else {
+                $connection->assertOAuthContext('sandbox', (string) config('services.superpdp.client_id'), Emission\SandboxEmissionAuthorization::API_URL);
+                $proofs = $evidenceService->assess($actor, $stored, $data, $connection, $verificationReference);
+            }
             $passed = false;
             if ($validation !== null) {
                 if (($validation->data['operation'] ?? null) !== 'validation' || ($validation->data['input_sha256'] ?? null) !== hash('sha256', $xml)
@@ -104,7 +109,7 @@ class PreparedCiiArchive
             $manifest = [
                 'schema_version' => 1, 'mode' => $mode, 'ready_for_emission' => $ready,
                 'provenance' => $simulated ? 'simulated' : (in_array('cached', $sources, true) ? 'cached' : 'live'),
-                'user_id' => $actor->id, 'invoice_id' => $stored->id, 'environment' => 'sandbox',
+                'user_id' => $actor->id, 'invoice_id' => $stored->id, 'environment' => $production ? 'production' : 'sandbox',
                 'oauth_client_id' => $connection->oauth_client_id, 'api_url' => $connection->api_url, 'provider_company_id' => $connection->superpdp_company_id,
                 'prepared_at' => $validation?->observedAt ?? $conversion->observedAt,
                 'source_sha256' => CiiPreparationEvidence::hash($data), 'payload_sha256' => $payloadHash,

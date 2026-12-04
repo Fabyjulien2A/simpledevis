@@ -43,8 +43,14 @@ jobs:
       - name: Generate app key
         run: php artisan key:generate
 
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
       - name: Install Node dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build assets
         run: npm run build

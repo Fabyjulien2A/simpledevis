@@ -1,5 +1,17 @@
 <x-app-layout>
 
+    @php
+        $connectionState = $connectionState ?? null;
+        [$connectionLabel, $connectionColor] = match ($connectionState) {
+            'active' => ['Connexion active', 'green'],
+            'renewing' => ['Renouvellement en cours', 'amber'],
+            'renew' => ['Jeton à renouveler', 'amber'],
+            'auto_renew' => ['Renouvellement à la prochaine synchronisation', 'amber'],
+            'reconnect' => ['Reconnexion requise', 'red'],
+            default => $connection?->status === 'connected' ? ['Connecté', 'green'] : ['Non connecté', 'red'],
+        };
+    @endphp
+
     <x-slot name="header">
         <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
 
@@ -13,15 +25,14 @@
                 </p>
             </div>
 
-            @if($connection?->status === 'connected')
-                <span class="inline-flex items-center rounded-full bg-green-100 px-4 py-2 text-sm font-semibold text-green-700">
-                    ● Connecté
-                </span>
-            @else
-                <span class="inline-flex items-center rounded-full bg-red-100 px-4 py-2 text-sm font-semibold text-red-700">
-                    ● Non connecté
-                </span>
-            @endif
+            <span @class([
+                'inline-flex items-center rounded-full px-4 py-2 text-sm font-semibold',
+                'bg-green-100 text-green-700' => $connectionColor === 'green',
+                'bg-amber-100 text-amber-700' => $connectionColor === 'amber',
+                'bg-red-100 text-red-700' => $connectionColor === 'red',
+            ])>
+                ● {{ $connectionLabel }}
+            </span>
 
         </div>
     </x-slot>
@@ -41,6 +52,10 @@
                 </div>
             @endif
 
+            <a href="{{ route('electronic-invoicing.reporting.show') }}" class="mb-6 inline-block text-sm font-semibold text-indigo-800 underline">
+                Évaluer une opération pour l’e-reporting
+            </a>
+
             <div class="grid gap-6 lg:grid-cols-2">
 
                 {{-- SUPER PDP --}}
@@ -59,9 +74,11 @@
                             </p>
                         </div>
 
-                        <div class="rounded-xl bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700">
-                            Bac à sable
-                        </div>
+                        @if(in_array(config('services.superpdp.environment'), ['sandbox', 'production'], true))
+                            <div class="rounded-xl bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700">
+                                {{ config('services.superpdp.environment') === 'sandbox' ? 'Bac à sable' : 'Production' }}
+                            </div>
+                        @endif
 
                     </div>
 
@@ -72,8 +89,13 @@
                                 Statut
                             </span>
 
-                            <span class="text-sm font-semibold {{ $connection?->status === 'connected' ? 'text-green-600' : 'text-red-600' }}">
-                                {{ $connection?->status === 'connected' ? 'Connecté' : 'Non connecté' }}
+                            <span @class([
+                                'text-sm font-semibold',
+                                'text-green-600' => $connectionColor === 'green',
+                                'text-amber-700' => $connectionColor === 'amber',
+                                'text-red-600' => $connectionColor === 'red',
+                            ])>
+                                {{ $connectionLabel }}
                             </span>
                         </div>
 
@@ -129,7 +151,7 @@
                             </span>
 
                             <span class="text-sm font-semibold text-gray-900">
-                                {{ $connection?->last_sync_at?->format('d/m/Y à H:i') ?? 'Jamais' }}
+                                {{ $connection?->last_sync_at?->copy()->timezone('Europe/Paris')->format('d/m/Y à H:i') ?? 'Jamais' }}
                             </span>
                         </div>
 
@@ -138,7 +160,7 @@
         Synchronisation automatique
     </span>
 
-    @if($connection?->status === 'connected' && $connection?->reception_enabled)
+    @if($connection?->status === 'connected' && $connection?->reception_enabled && $connectionState !== 'reconnect' && config('services.superpdp.reception_schedule_enabled') === true)
         <span class="inline-flex items-center gap-2 text-sm font-semibold text-green-600">
             <span class="h-2 w-2 rounded-full bg-green-500"></span>
             Toutes les 15 minutes
@@ -165,8 +187,21 @@
 
                     <div class="mt-8">
 
+                        @if($connectionState === 'renew')
+                            <form method="POST" action="{{ route('electronic-invoicing.refresh') }}" class="mb-3">
+                                @csrf
+                                <button
+                                    type="submit"
+                                    class="inline-flex w-full items-center justify-center rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+                                >
+                                    Renouveler la connexion
+                                </button>
+                            </form>
+                        @endif
+
                         @if($connection?->status === 'connected')
 
+                            @if($connectionState !== 'reconnect')
                             <form
                                 method="POST"
                                 action="{{ route('electronic-invoicing.sync') }}"
@@ -181,6 +216,7 @@
                                     Synchroniser les factures
                                 </button>
                             </form>
+                            @endif
 
                             <form
                                 method="POST"
@@ -196,16 +232,17 @@
                                 </button>
                             </form>
 
-                        @else
+                        @endif
 
-                            <form method="POST" action="{{ route('electronic-invoicing.connect') }}">
+                        @if($connectionState !== 'renewing' && ($connection?->status !== 'connected' || $connectionState === 'reconnect'))
+                            <form method="POST" action="{{ route('electronic-invoicing.connect') }}" @class(['mt-3' => $connection?->status === 'connected'])>
                                 @csrf
 
                                 <button
                                     type="submit"
                                     class="inline-flex w-full items-center justify-center rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
                                 >
-                                    Connecter SUPER PDP
+                                    {{ $connectionState === 'reconnect' ? 'Reconnecter SUPER PDP' : 'Connecter SUPER PDP' }}
                                 </button>
                             </form>
 

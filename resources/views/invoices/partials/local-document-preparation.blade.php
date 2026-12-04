@@ -6,11 +6,14 @@
     <h3 id="local-document-title" class="text-lg font-semibold text-gray-900">Préparation documentaire locale</h3>
     <p class="mt-2 text-sm text-gray-600">Les données structurées ci-dessous serviront au futur CII. Elles sont calculées en mémoire à partir des informations figées de cette facture, sans modifier de donnée.</p>
 
+    @if($ciiResult['state'] === 'none')
     <div class="mt-4 grid gap-3 sm:grid-cols-3">
         @foreach(['CII non produit', 'Validation non effectuée', 'Envoi bloqué'] as $state)
             <p class="rounded-xl bg-slate-100 p-3 text-sm font-semibold text-slate-700">{{ $state }}</p>
         @endforeach
     </div>
+
+    @endif
 
     @if($document)
         <p class="mt-4 text-sm font-semibold text-emerald-800">Contrôles documentaires locaux réussis</p>

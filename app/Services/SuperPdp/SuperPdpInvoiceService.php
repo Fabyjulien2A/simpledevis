@@ -2,21 +2,19 @@
 
 namespace App\Services\SuperPdp;
 
-use App\Models\ElectronicInvoiceEvent;
+use App\Models\Company;
 use App\Models\SupplierInvoice;
 use App\Models\SuperPdpConnection;
 use Illuminate\Http\Client\RequestException;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
+use Throwable;
 
 class SuperPdpInvoiceService
 {
+    public function __construct(private readonly SuperPdpOAuthService $oauthService) {}
 
-public function __construct(
-    private readonly SuperPdpOAuthService $oauthService
-) {
-}
     /**
      * Récupère une page de factures depuis SUPER PDP.
      *
@@ -26,9 +24,6 @@ public function __construct(
         SuperPdpConnection $connection,
         ?int $startingAfterId = null
     ): array {
-           $connection = $this->oauthService
-        ->ensureValidAccessToken($connection);
-
         $query = [
             'direction' => 'in',
             'order' => 'asc',
@@ -38,26 +33,7 @@ public function __construct(
             $query['starting_after_id'] = $startingAfterId;
         }
 
-        $response = Http::withToken($connection->access_token)
-            ->acceptJson()
-            ->timeout(30)
-            ->retry(2, 500)
-            ->get(
-                $this->apiUrl() . '/invoices',
-                $query
-            );
-
-        $response->throw();
-
-        $data = $response->json();
-
-        if (!is_array($data)) {
-            throw new RuntimeException(
-                'La réponse de SUPER PDP est invalide.'
-            );
-        }
-
-        return $data;
+        return $this->readInvoices($connection, '/invoices', $query);
     }
 
     /**
@@ -69,28 +45,124 @@ public function __construct(
         SuperPdpConnection $connection,
         int $invoiceId
     ): array {
-        $connection = $this->oauthService
-    ->ensureValidAccessToken($connection);
+        return $this->readInvoices($connection, '/invoices/'.$invoiceId);
+    }
 
+    public function synchronizePurchaseEvents(SuperPdpConnection $connection, SupplierInvoice $invoice): int
+    {
+        $this->assertPurchaseBinding($connection, $invoice);
+        $cursor = (int) $invoice->events()->reorder()->max('superpdp_event_id');
+        $added = 0;
+
+        for ($page = 0; $page < 5; $page++) {
+            $response = $this->readInvoices($connection, '/invoice_events', [
+                'invoice_id' => $invoice->superpdp_invoice_id,
+                'starting_after_id' => $cursor,
+                'limit' => 100,
+            ]);
+            $events = $response['data'] ?? null;
+            $hasAfter = $response['has_after'] ?? null;
+            if (! is_array($events) || ! array_is_list($events) || ! is_bool($hasAfter)
+                || count($events) > 100 || ($hasAfter && $events === [])) {
+                throw new RuntimeException('Pagination des événements SUPER PDP invalide.');
+            }
+
+            foreach ($events as $event) {
+                if (! is_array($event) || ($event['invoice_id'] ?? null) !== $invoice->superpdp_invoice_id
+                    || ! is_int($event['id'] ?? null) || $event['id'] <= $cursor
+                    || ! is_string($event['status_code'] ?? null)
+                    || ! preg_match('/\A[a-z][a-z0-9_-]*:[A-Za-z0-9:_-]{1,120}\z/', $event['status_code'])
+                    || ! is_string($event['status_text'] ?? null)
+                    || ! is_string($event['created_at'] ?? null) || $event['created_at'] === '') {
+                    throw new RuntimeException('Événement SUPER PDP invalide ou rattaché à une autre facture.');
+                }
+                $cursor = $event['id'];
+            }
+
+            if ($events !== []) {
+                $added += $connection->getConnection()->transaction(function () use ($connection, $invoice, $events) {
+                    $current = app()->environment('sandbox')
+                        ? $this->lockReceptionConnection($connection)
+                        : $this->lockConnectedReception($connection);
+                    $locked = $invoice->newQuery()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+                    $this->assertPurchaseBinding($current, $locked);
+                    if ($locked->superpdp_invoice_id !== $invoice->superpdp_invoice_id) {
+                        throw new RuntimeException('Le rattachement de la facture a changé.');
+                    }
+
+                    return $this->storePurchaseEvents($locked, $events);
+                });
+            }
+            if (! $hasAfter) {
+                break;
+            }
+        }
+
+        return $added;
+    }
+
+    private function assertPurchaseBinding(SuperPdpConnection $connection, SupplierInvoice $invoice): void
+    {
+        if ($invoice->company_id !== $connection->company_id || $invoice->direction !== 'in'
+            || $invoice->superpdp_invoice_id <= 0 || $invoice->superpdp_company_id <= 0
+            || $invoice->superpdp_company_id !== $connection->superpdp_company_id
+            || ! $connection->reception_enabled) {
+            throw new RuntimeException('Rattachement de la facture reçue invalide.');
+        }
+    }
+
+    private function readInvoices(SuperPdpConnection $connection, string $path, array $query = []): array
+    {
+        if (app()->environment('sandbox')) {
+            return $this->readSandboxInvoices($connection, $path, $query);
+        }
+
+        $connection = $this->oauthService->ensureValidAccessToken($connection);
         $response = Http::withToken($connection->access_token)
             ->acceptJson()
             ->timeout(30)
             ->retry(2, 500)
-            ->get(
-                $this->apiUrl() . '/invoices/' . $invoiceId
-            );
+            ->get($this->apiUrl().$path, $query);
 
         $response->throw();
 
         $data = $response->json();
 
-        if (!is_array($data)) {
+        if (! is_array($data)) {
             throw new RuntimeException(
-                'Le détail de la facture SUPER PDP est invalide.'
+                $path === '/invoices' ? 'La réponse de SUPER PDP est invalide.' : 'Le détail de la facture SUPER PDP est invalide.'
             );
         }
 
         return $data;
+    }
+
+    private function readSandboxInvoices(SuperPdpConnection $connection, string $path, array $query): array
+    {
+        try {
+            $access = $this->oauthService->sandboxAccessForPurchases($connection);
+            $url = $access->api_url.$path;
+            $response = $this->readWithSandboxToken($access->access_token, $url, $query);
+            if (SuperPdpOAuthService::responseRejectsAccessToken($response)) {
+                $access = $this->oauthService->sandboxAccessForPurchases($connection, $access->access_token);
+                $response = $this->readWithSandboxToken($access->access_token, $url, $query);
+            }
+            $data = $response->json();
+            if (! $response->successful() || ! is_array($data)) {
+                throw new SandboxOAuthUnavailable(SandboxOAuthUnavailable::UNAVAILABLE);
+            }
+
+            return $data;
+        } catch (SandboxOAuthUnavailable $exception) {
+            throw $exception;
+        } catch (Throwable) {
+            throw new SandboxOAuthUnavailable(SandboxOAuthUnavailable::UNAVAILABLE);
+        }
+    }
+
+    private function readWithSandboxToken(#[\SensitiveParameter] string $token, string $url, array $query): Response
+    {
+        return Http::withToken($token)->acceptJson()->withoutRedirecting()->timeout(30)->get($url, $query);
     }
 
     /**
@@ -101,10 +173,12 @@ public function __construct(
      * @throws RequestException
      */
     public function synchronize(
-        SuperPdpConnection $connection
+        SuperPdpConnection $connection,
+        ?int $pageBudget = null,
     ): int {
         $synchronizedCount = 0;
         $startingAfterId = (int) $connection->last_invoice_id;
+        $pagesProcessed = 0;
 
         do {
             $pageStartingAfterId = $startingAfterId;
@@ -141,8 +215,14 @@ public function __construct(
                     $connection,
                     $superPdpInvoiceId
                 );
+                if (($invoiceData['id'] ?? null) !== $superPdpInvoiceId) {
+                    if (app()->environment('sandbox')) {
+                        throw new SandboxOAuthUnavailable(SandboxOAuthUnavailable::UNAVAILABLE);
+                    }
+                    throw new RuntimeException('Le détail SUPER PDP ne correspond pas à la facture demandée.');
+                }
 
-                $this->storeInvoice(
+                $stored = $this->storeInvoice(
                     $connection,
                     $invoiceData
                 );
@@ -152,20 +232,69 @@ public function __construct(
                     $superPdpInvoiceId
                 );
 
-                $synchronizedCount++;
+                if ($stored !== null) {
+                    $synchronizedCount++;
+                }
             }
 
             if ($hasAfter && $startingAfterId <= $pageStartingAfterId) {
                 throw new RuntimeException('La pagination SUPER PDP ne permet aucune progression du curseur.');
             }
-        } while ($hasAfter === true);
+            $pagesProcessed++;
+        } while ($hasAfter && ($pageBudget === null || $pagesProcessed < $pageBudget));
 
-        $connection->update([
-            'last_invoice_id' => $startingAfterId,
-            'last_sync_at' => now(),
-        ]);
+        if (app()->environment('sandbox')) {
+            $connection->getConnection()->transaction(function () use ($connection, $startingAfterId) {
+                $current = $this->lockReceptionConnection($connection);
+                $current->update([
+                    'last_invoice_id' => max($current->last_invoice_id ?? 0, $startingAfterId),
+                    'last_sync_at' => now(),
+                ]);
+            });
+        } else {
+            $progress = $connection->getConnection()->transaction(function () use ($connection, $startingAfterId) {
+                $current = $this->lockConnectedReception($connection);
+                $progress = [
+                    'last_invoice_id' => max($current->last_invoice_id ?? 0, $startingAfterId),
+                    'last_sync_at' => now(),
+                ];
+                $current->update($progress);
+
+                return $progress;
+            });
+            $connection->forceFill($progress)->syncOriginalAttributes(array_keys($progress));
+        }
 
         return $synchronizedCount;
+    }
+
+    private function lockReceptionConnection(SuperPdpConnection $connection): SuperPdpConnection
+    {
+        SandboxDatabaseIsolation::assertConfiguredScope();
+        // Match the OAuth lock order before the import takes foreign-key locks.
+        $company = Company::on($connection->getConnectionName())->whereKey($connection->company_id)->lockForUpdate()->firstOrFail();
+        $current = $connection->newQuery()->whereKey($connection->id)->lockForUpdate()->firstOrFail();
+        if ((auth()->check() ? $company->user_id !== auth()->id() : ! app()->runningInConsole())
+            || $current->company_id !== $company->id || $current->superpdp_company_id !== $connection->superpdp_company_id
+            || $current->environment !== $connection->environment || $current->oauth_client_id !== $connection->oauth_client_id
+            || $current->api_url !== $connection->api_url || ! $current->reception_enabled) {
+            throw new SandboxOAuthUnavailable(SandboxOAuthUnavailable::UNAVAILABLE);
+        }
+
+        return $current;
+    }
+
+    private function lockConnectedReception(SuperPdpConnection $connection): SuperPdpConnection
+    {
+        $current = $connection->newQuery()->whereKey($connection->id)->lockForUpdate()->firstOrFail();
+        if ($current->company_id !== $connection->company_id
+            || $current->superpdp_company_id !== $connection->superpdp_company_id
+            || $current->environment !== $connection->environment || $current->oauth_client_id !== $connection->oauth_client_id
+            || $current->api_url !== $connection->api_url || $current->status !== 'connected') {
+            throw new RuntimeException('La connexion SUPER PDP a changé pendant la synchronisation.');
+        }
+
+        return $current;
     }
 
     /**
@@ -174,7 +303,7 @@ public function __construct(
     private function storeInvoice(
         SuperPdpConnection $connection,
         array $invoiceData
-    ): SupplierInvoice {
+    ): ?SupplierInvoice {
         // Contrôle avant la transaction : aucun document non entrant ne doit être écrit.
         if (($invoiceData['direction'] ?? null) !== 'in') {
             throw new RuntimeException('Seules les factures entrantes SUPER PDP peuvent être importées.');
@@ -188,10 +317,16 @@ public function __construct(
             throw new RuntimeException('La facture SUPER PDP ne correspond pas à l’entreprise de la connexion OAuth.');
         }
 
-        return DB::transaction(function () use (
+        $sandbox = app()->environment('sandbox');
+        $import = function () use (
             $connection,
-            $invoiceData
+            $invoiceData,
+            $sandbox
         ) {
+            $current = $sandbox ? $this->lockReceptionConnection($connection) : $this->lockConnectedReception($connection);
+            if ($current->last_invoice_id >= $invoiceData['id']) {
+                return null;
+            }
             $electronicInvoice = $invoiceData['en_invoice'] ?? [];
 
             $seller = $electronicInvoice['seller'] ?? [];
@@ -231,7 +366,7 @@ public function __construct(
             /*
              * Création ou mise à jour de la facture.
              */
-            $supplierInvoice = SupplierInvoice::updateOrCreate(
+            $supplierInvoice = SupplierInvoice::on($connection->getConnectionName())->updateOrCreate(
                 [
                     'company_id' => $connection->company_id,
 
@@ -437,45 +572,33 @@ public function __construct(
                 $events = [];
             }
 
-            foreach ($events as $event) {
-                $superPdpEventId = (int) ($event['id'] ?? 0);
-
-                if ($superPdpEventId <= 0) {
-                    continue;
-                }
-
-                ElectronicInvoiceEvent::updateOrCreate(
-                    [
-                        'superpdp_event_id' =>
-                            $superPdpEventId,
-                    ],
-                    [
-                        'supplier_invoice_id' =>
-                            $supplierInvoice->id,
-
-                        'event_type' =>
-                            $event['status_text']
-                                ?? $event['event_type']
-                                ?? $event['status_code']
-                                ?? 'Événement SUPER PDP',
-
-                        'status' =>
-                            $event['status_code']
-                                ?? $event['status']
-                                ?? null,
-
-                        'event_date' =>
-                            $event['created_at']
-                                ?? $event['event_date']
-                                ?? null,
-
-                        'payload' => $event,
-                    ]
-                );
-            }
+            $this->storePurchaseEvents($supplierInvoice, $events);
 
             return $supplierInvoice;
-        });
+        };
+
+        return $connection->getConnection()->transaction($import);
+    }
+
+    private function storePurchaseEvents(SupplierInvoice $invoice, array $events): int
+    {
+        $added = 0;
+        foreach ($events as $event) {
+            $remoteId = (int) ($event['id'] ?? 0);
+            if ($remoteId <= 0) {
+                continue;
+            }
+
+            $stored = $invoice->events()->updateOrCreate(['superpdp_event_id' => $remoteId], [
+                'event_type' => $event['status_text'] ?? $event['event_type'] ?? $event['status_code'] ?? 'Événement SUPER PDP',
+                'status' => $event['status_code'] ?? $event['status'] ?? null,
+                'event_date' => $event['created_at'] ?? $event['event_date'] ?? null,
+                'payload' => $event,
+            ]);
+            $added += (int) $stored->wasRecentlyCreated;
+        }
+
+        return $added;
     }
 
     /**

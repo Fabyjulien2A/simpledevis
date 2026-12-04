@@ -31,6 +31,13 @@ class InvoiceDestinationVerification
     public function verify(User $actor, Invoice $invoice): array
     {
         $stored = $this->owned($actor, $invoice);
+        $demo = config('superpdp_verification.destination_demo');
+        if ($demo === null) {
+            $previous = $this->latest($actor, $stored);
+            if (($previous['verified'] ?? false) === true) {
+                return $previous;
+            }
+        }
         $report = ['schema_version' => 1, 'kind' => 'buyer_destination', 'id' => (string) Str::uuid(),
             'user_id' => $actor->id, 'invoice_id' => $stored->id, 'checked_at' => now()->toIso8601String(),
             'contract_version' => '1.39.0.beta', 'directory_scope' => 'french_directory',
@@ -48,7 +55,6 @@ class InvoiceDestinationVerification
             $report['buyer_siren'] = $siren;
             $report['declared_address'] = InvoiceEmissionContext::resolve($data, [])['buyer_electronic_address'] ?? null;
             $this->simpleAddress($data);
-            $demo = config('superpdp_verification.destination_demo');
             $responses = null;
             if ($demo !== null) {
                 if (! app()->environment(['local', 'testing']) || ! is_string($demo)) {

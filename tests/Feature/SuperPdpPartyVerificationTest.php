@@ -134,6 +134,92 @@ it('never promotes mock responses even when the future live-read flag is enabled
         ->and($result['emission_ready'])->toBeFalse();
 });
 
+it('only reuses recent private party evidence for the frozen source and current OAuth generation', function (string $change) {
+    config(['superpdp_verification.live_reads_enabled' => true]);
+    $report = ($this->verify)();
+    unset($report['audit_reference']);
+    $report['oauth_binding'] = ReadOnlyQualificationGateway::forInvoice($this->owner, $this->invoice, 'production')->credentialBinding;
+    foreach (['buyer_destination', 'seller_identity', 'seller_session'] as $key) {
+        $report['checks'][$key]['source'] = 'live';
+        $report['checks'][$key]['verified'] = true;
+    }
+    $report['checks']['buyer_destination']['observed_at'] = $change === 'expired'
+        ? now()->subMinutes(15)->toIso8601String() : now()->subMinute()->toIso8601String();
+    if ($change === 'source') {
+        $report['source_sha256'] = str_repeat('0', 64);
+    }
+    $audit = app(VerificationAuditStore::class);
+    expect($audit->latestQualifiedParties($this->owner, $this->invoice))->toBeNull();
+    $reference = $audit->storeQualifiedParties($this->owner, $this->invoice, $report);
+    if ($change === 'credential') {
+        $this->connection->update(['refresh_token' => 'ROTATED-REFRESH']);
+    }
+    if ($change === 'disabled') {
+        config(['superpdp_verification.live_reads_enabled' => false]);
+    }
+    $result = app(InvoicePartyVerification::class)->verify($this->owner, $this->invoice, 'production');
+    if ($change === 'none') {
+        expect($result)->toBe($report + ['audit_reference' => $reference]);
+        $this->get(route('invoices.electronic-preparation', $this->invoice))->assertOk()
+            ->assertSee('Les preuves sont valides jusqu’au')->assertDontSee('Vérifier les parties')
+            ->assertDontSee($reference)->assertDontSee($report['oauth_binding']['credential_sha256']);
+        $this->post(route('invoices.verify-parties', $this->invoice), ['environment' => 'sandbox', 'company_id' => 999])
+            ->assertRedirect(route('invoices.electronic-preparation', $this->invoice))->assertSessionHasNoErrors();
+    } else {
+        expect($result['status'])->not->toBe('passed')->and($result['audit_reference'])->not->toBe($reference);
+    }
+    expect($result['emission_ready'])->toBeFalse()->and(ElectronicInvoice::count())->toBe(0);
+})->with(['none', 'credential', 'expired', 'source', 'disabled']);
+
+it('keeps generic party verification closed by default and isolated by invoice owner', function () {
+    $url = route('invoices.verify-parties', $this->invoice);
+    $this->post($url)->assertNotFound();
+    $this->get(route('invoices.electronic-preparation', $this->invoice))->assertOk()->assertDontSee('Vérifier les parties');
+    config(['superpdp_verification.live_reads_enabled' => true]);
+    $this->get(route('invoices.electronic-preparation', $this->invoice))->assertOk()->assertSee('Vérifier les parties');
+    expect($this->seen)->toBe([]);
+    $this->actingAs(User::factory()->create())->post($url)->assertForbidden();
+});
+
+it('prepares and reuses a French CII simulation using the current private qualification', function () {
+    config(['superpdp_verification.live_reads_enabled' => true, 'superpdp_preparation.production_web_enabled' => true]);
+    $report = ($this->verify)();
+    unset($report['audit_reference']);
+    $report['oauth_binding'] = ReadOnlyQualificationGateway::forInvoice($this->owner, $this->invoice, 'production')->credentialBinding;
+    foreach (['buyer_destination', 'seller_identity', 'seller_session'] as $key) {
+        $report['checks'][$key]['source'] = 'live';
+        $report['checks'][$key]['verified'] = true;
+    }
+    $reference = app(VerificationAuditStore::class)->storeQualifiedParties($this->owner, $this->invoice, $report);
+    $payload = app(\App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder::class)->build($this->invoice);
+    $xml = \Tests\Support\PreparedCiiFixture::xml($payload);
+    $gateway = \App\Services\SuperPdp\SandboxCiiPreparationGateway::forProduction($this->owner, $this->invoice, $report['source_sha256'], $reference, [
+        \Bluerock\SuperPdp\Requests\Invoices\ConvertInvoiceRequest::class => MockResponse::make($xml, 200, ['Content-Type' => 'application/xml']),
+        \Bluerock\SuperPdp\Requests\ValidationReports\CreateValidationReportRequest::class => MockResponse::make(\Tests\Support\PreparedCiiFixture::report($xml)),
+    ]);
+    $service = app(\App\Services\SuperPdp\InvoiceCiiPreparation::class);
+    $result = $service->produce($this->owner, $this->invoice, $reference, $gateway);
+    expect($result['status'])->toBe('prepared_simulation')->and($result['ready_for_emission'])->toBeFalse()
+        ->and(ElectronicInvoice::count())->toBe(0);
+    expect($service->produce($this->owner, $this->invoice, $reference, $gateway)['reason'])->toBe('reservation_reused');
+    expect(array_column($gateway->requests(), 'method'))->toBe(['POST', 'POST']);
+    $this->connection->update(['refresh_token' => 'ROTATED-REFRESH']);
+    expect(fn () => $gateway->context())->toThrow(RuntimeException::class);
+});
+
+it('stops authenticated party reads when OAuth changes between observations', function () {
+    $response = MockResponse::make($this->remoteSession)->throw(function () {
+        $this->connection->update(['refresh_token' => 'ROTATED-DURING-VERIFICATION']);
+
+        return null;
+    });
+    $result = ($this->verify)([GetSessionMeRequest::class => $response]);
+
+    expect($result['checks']['seller_identity']['reason'])->toBe('oauth_binding_changed')
+        ->and($result['checks']['source_consistency']['status'])->toBe('ambiguous')
+        ->and($this->seen)->toHaveCount(1);
+});
+
 it('distinguishes refusal ambiguity and unavailable buyer routing', function (string $case, string $status) {
     $body = match ($case) {
         'absent' => ['data' => []], 'inactive' => ['data' => [array_replace($this->buyerEntry, ['is_active' => false])]],

@@ -16,12 +16,13 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Saloon\Config;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\Support\ReadOnlyDraftPreviewDatabase;
 use Tests\Support\SuperPdpPayloadFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::swap(new class extends Factory
@@ -32,7 +33,6 @@ beforeEach(function () {
         }
     });
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => throw new LogicException('SDK sender forbidden'));
     $this->app->bind(InvoiceCiiPreparation::class, static fn () => throw new LogicException('Producer forbidden on GET'));
     $destinations = $this->createMock(InvoiceDestinationVerification::class);
@@ -168,6 +168,7 @@ it('shows verified document states and privately downloads exact bytes without r
     $reservation = ($this->prepareFixture)($kind, $validation);
     ($this->readOnly)($this->open)->assertOk()->assertSee($label)->assertSee('14/11/2026 13:00:00')
         ->assertSee('Préparation documentaire locale')->assertSee('Vérification de la destination électronique')
+        ->assertDontSee('CII non produit')->assertDontSee('id="cii-preparation-unavailable"', false)
         ->assertDontSee($reservation['directory'])->assertDontSee('invoice-cii/v1/');
     ($this->readOnly)(fn () => ($this->download)($reservation['reservation_id']))->assertOk()
         ->assertHeader('Content-Type', 'application/xml; charset=UTF-8')->assertHeader('Cache-Control', 'no-store, private')
@@ -270,8 +271,7 @@ it('never enables the preparation button or creates a generation POST', function
     $dom = new DOMDocument;
     @$dom->loadHTML('<?xml encoding="UTF-8">'.$response->getContent());
     $x = new DOMXPath($dom);
-    $button = $x->query('//section[@aria-labelledby="cii-document-title"]//button')->item(0);
-    expect($button->hasAttribute('disabled'))->toBeTrue()->and($button->getAttribute('type'))->toBe('button')
+    expect($x->query('//section[@aria-labelledby="cii-document-title"]//button')->length)->toBe(0)
         ->and($x->query('//section[@aria-labelledby="cii-document-title"]//form')->length)->toBe(0);
     ($this->readOnly)(fn () => $this->post(route('invoices.cii-download', ['invoice' => 99, 'reservation' => str_repeat('a', 64)])))
         ->assertStatus(405);

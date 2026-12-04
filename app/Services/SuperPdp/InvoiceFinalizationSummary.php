@@ -60,10 +60,12 @@ class InvoiceFinalizationSummary
                 }
             }
         }
+        $reviewsQuotedLines = $draft?->quote_id !== null && $draft->billing_mode === Invoice::BILLING_AUTOMATIC
+            && $draft->calculation_version === null && array_key_exists('items', $input);
         $data = array_merge($data, [
             'date' => $input['date'] ?? null, 'due_date' => $input['due_date'] ?? null,
             'french_business_process_type' => $input['french_business_process_type'] ?? null,
-            'calculation_version' => $draft ? $draft->calculation_version : 'decimal-v1',
+            'calculation_version' => $draft && ! $reviewsQuotedLines ? $draft->calculation_version : 'decimal-v1',
             'status' => $draft?->status ?? 'non_payee', 'amount_paid' => $draft?->amount_paid ?? '0.00',
             'payments' => $draft ? $draft->payments()->pluck('id')->all() : [],
             'issued_credit_notes' => $draft ? $draft->creditNotes()->where('status', 'issued')->pluck('id')->all() : [],
@@ -108,8 +110,38 @@ class InvoiceFinalizationSummary
         $compatibilityBlockers = array_values(array_filter($result['blockers'], fn ($blocker) => $blocker['category'] === 'unsupported'
             || in_array($blocker['field'], ['seller.country_code', 'buyer.country_code', 'buyer.client_type'], true)));
         $profileCompatible = $company !== null && $client !== null && $compatibilityBlockers === [];
+        $billingDecision = $this->decideBilling($data, $groups, $company, $client);
+        $showBillingDecision = ($input['billing_mode'] ?? $draft?->billing_mode) !== null;
 
-        return compact('data', 'context', 'groups', 'unavailable', 'profileCompatible', 'compatibilityBlockers');
+        return compact('data', 'context', 'groups', 'unavailable', 'profileCompatible', 'compatibilityBlockers',
+            'billingDecision', 'showBillingDecision');
+    }
+
+    private function decideBilling(array $data, array $groups, ?Company $company, ?Client $client): string
+    {
+        $sellerCountry = $data['seller']['country_code'] ?? null;
+        $buyerCountry = $data['buyer']['country_code'] ?? null;
+        $buyerType = $data['buyer']['client_type'] ?? null;
+        if ($company === null || $client === null || blank($sellerCountry) || blank($buyerCountry) || blank($buyerType)) {
+            return 'information';
+        }
+        if ($sellerCountry !== 'FR' || ! preg_match('/^[A-Z]{2}$/D', $buyerCountry)
+            || ! in_array($buyerType, ['professional', 'individual'], true)) {
+            return 'unsupported';
+        }
+        if (! in_array($data['french_business_process_type'], Invoice::FRENCH_BUSINESS_PROCESS_TYPES, true)) {
+            return 'information';
+        }
+        if ($buyerType === 'individual' || $buyerCountry !== 'FR') {
+            return 'classic';
+        }
+
+        $blockers = array_merge(...array_values($groups));
+        if (in_array('unsupported', array_column($blockers, 'category'), true)) {
+            return 'unsupported';
+        }
+
+        return $data['calculation_version'] === 'decimal-v1' && $blockers === [] ? 'electronic' : 'information';
     }
 
     public function assertProfileCompatible(?string $profile, ?Company $company, Client $client, array $input, ?Invoice $draft = null): void

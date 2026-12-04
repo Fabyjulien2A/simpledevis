@@ -3,8 +3,12 @@
 namespace App\Http\Controllers;
 
 use App\Models\SupplierInvoice;
+use App\Services\SuperPdp\SandboxOAuthUnavailable;
+use App\Services\SuperPdp\SuperPdpInvoiceService;
 use Bluerock\SuperPdp\SuperPdpConnector;
 use Bluerock\SuperPdp\Requests\Invoices\GetInvoiceRequest;
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Response;
 use Illuminate\View\View;
@@ -18,15 +22,14 @@ class SupplierInvoiceController extends Controller
     /**
      * Affiche la liste des factures reçues.
      */
-    public function index(): View
+    public function index(): View|RedirectResponse
 {
     $company = request()->user()->company;
 
-    abort_unless(
-        $company,
-        404,
-        'Aucune entreprise associée à ce compte.'
-    );
+    if ($company === null) {
+        return redirect()->route('company.edit')
+            ->with('error', 'Renseignez votre entreprise pour accéder à vos factures fournisseurs.');
+    }
 
     $search = trim(
         (string) request('search')
@@ -80,7 +83,7 @@ class SupplierInvoiceController extends Controller
 
     return view(
         'supplier-invoices.index',
-        compact('invoices')
+        ['invoices' => $invoices, 'connection' => $company->superPdpConnection]
     );
 }
 
@@ -98,157 +101,115 @@ class SupplierInvoiceController extends Controller
             'payments',
         ]);
 
+        $paymentId = request()->query('modifier_paiement');
+        $editingPayment = $supplierInvoice->payments->first(
+            fn (SupplierInvoicePayment $payment) => (string) $payment->id === $paymentId
+        );
+        $paymentLimit = $editingPayment === null
+            ? $supplierInvoice->remaining_amount ?? $supplierInvoice->total_ttc
+            : (string) $supplierInvoice->remainingAfterPayments($editingPayment->id);
+
         return view(
             'supplier-invoices.show',
-            compact('supplierInvoice')
+            compact('supplierInvoice', 'editingPayment', 'paymentLimit')
         );
     }
 
-    /**
- * Enregistre un paiement sur une facture fournisseur.
- */
-public function storePayment(
-    Request $request,
-    SupplierInvoice $supplierInvoice
-): RedirectResponse {
-    $this->authorizeCompanyInvoice($supplierInvoice);
-
-    $validated = $request->validate([
-        'amount' => ['required', 'numeric', 'min:0.01'],
-        'paid_at' => ['required', 'date'],
-        'method' => ['required', 'string', 'max:50'],
-        'reference' => ['nullable', 'string', 'max:255'],
-        'notes' => ['nullable', 'string', 'max:2000'],
-    ]);
-
-    $alreadyPaid = (float) $supplierInvoice
-        ->payments()
-        ->sum('amount');
-
-    $remainingBeforePayment = max(
-        0,
-        (float) $supplierInvoice->total_ttc - $alreadyPaid
-    );
-
-    if ((float) $validated['amount'] > $remainingBeforePayment) {
-        return redirect()
-            ->route('supplier-invoices.show', $supplierInvoice)
-            ->withErrors([
-                'amount' =>
-                    'Le montant saisi dépasse le reste à payer de '
-                    . number_format(
-                        $remainingBeforePayment,
-                        2,
-                        ',',
-                        ' '
-                    )
-                    . ' €.',
-            ])
-            ->withInput();
+    public function storePayment(Request $request, SupplierInvoice $supplierInvoice): RedirectResponse
+    {
+        return $this->savePayment($request, $supplierInvoice);
     }
 
-    $supplierInvoice->payments()->create($validated);
+    public function synchronizeEvents(SupplierInvoice $supplierInvoice, SuperPdpInvoiceService $service): RedirectResponse
+    {
+        $this->authorizeCompanyInvoice($supplierInvoice);
+        $redirect = redirect()->route('supplier-invoices.show', $supplierInvoice);
+        $connection = request()->user()->company->superPdpConnection;
+        if ($connection === null || ! $connection->reception_enabled) {
+            return $redirect->with('error', 'Activez la réception SUPER PDP pour actualiser les statuts.');
+        }
 
-    $supplierInvoice->refreshPaymentTotals();
+        try {
+            $count = $service->synchronizePurchaseEvents($connection, $supplierInvoice);
+        } catch (SandboxOAuthUnavailable $exception) {
+            return $redirect->with('error', $exception->getMessage());
+        } catch (Throwable) {
+            return $redirect->with('error', 'L’actualisation des statuts a été interrompue. Réessayez depuis la facture.');
+        }
 
-    return redirect()
-        ->route('supplier-invoices.show', $supplierInvoice)
-        ->with(
-            'success',
-            'Le paiement fournisseur a bien été enregistré.'
-        );
-}
-
-
-
-public function updatePayment(
-    Request $request,
-    SupplierInvoice $supplierInvoice,
-    SupplierInvoicePayment $payment
-): RedirectResponse {
-    $this->authorizeCompanyInvoice($supplierInvoice);
-
-    abort_unless(
-        $payment->supplier_invoice_id === $supplierInvoice->id,
-        404
-    );
-
-    $validated = $request->validate([
-        'amount' => ['required', 'numeric', 'min:0.01'],
-        'paid_at' => ['required', 'date'],
-        'method' => ['required', 'string', 'max:50'],
-        'reference' => ['nullable', 'string', 'max:255'],
-        'notes' => ['nullable', 'string', 'max:2000'],
-    ]);
-
-    $otherPaymentsTotal = (float) $supplierInvoice
-        ->payments()
-        ->whereKeyNot($payment->id)
-        ->sum('amount');
-
-    $maximumAmount = max(
-        0,
-        (float) $supplierInvoice->total_ttc - $otherPaymentsTotal
-    );
-
-    if ((float) $validated['amount'] > $maximumAmount) {
-        return redirect()
-            ->route('supplier-invoices.show', $supplierInvoice)
-            ->withErrors([
-                'amount' =>
-                    'Le montant saisi dépasse le maximum autorisé de '
-                    . number_format(
-                        $maximumAmount,
-                        2,
-                        ',',
-                        ' '
-                    )
-                    . ' €.',
-            ])
-            ->withInput();
+        return $redirect->with('success', $count === 0
+            ? 'Aucun nouvel événement SUPER PDP.'
+            : 'Événements SUPER PDP actualisés.');
     }
 
-    $payment->update($validated);
+    public function updatePayment(Request $request, SupplierInvoice $supplierInvoice, SupplierInvoicePayment $payment): RedirectResponse
+    {
+        return $this->savePayment($request, $supplierInvoice, $payment);
+    }
 
-    $supplierInvoice->refreshPaymentTotals();
+    private function savePayment(Request $request, SupplierInvoice $supplierInvoice, ?SupplierInvoicePayment $payment = null): RedirectResponse
+    {
+        $this->authorizeCompanyInvoice($supplierInvoice);
+        abort_if($payment !== null && $payment->supplier_invoice_id !== $supplierInvoice->id, 404);
 
-    return redirect()
-        ->route('supplier-invoices.show', $supplierInvoice)
-        ->with(
-            'success',
-            'Le paiement fournisseur a bien été modifié.'
-        );
-}
+        $validated = $request->validate([
+            'amount' => ['bail', 'required', 'numeric', 'regex:/\A[+-]?[0-9]{0,20}(?:\.[0-9]{0,12})?(?:[eE][+-]?[0-9]{1,2})?\z/', 'min:0.01'],
+            'paid_at' => ['required', 'date'],
+            'method' => ['required', 'string', 'max:50'],
+            'reference' => ['nullable', 'string', 'max:255'],
+            'notes' => ['nullable', 'string', 'max:2000'],
+        ]);
 
+        return $supplierInvoice->getConnection()->transaction(function () use ($supplierInvoice, $payment, $validated) {
+            $invoice = $this->lockPaymentInvoice($supplierInvoice);
+            $existing = $payment === null ? null : $invoice->payments()->whereKey($payment->id)->firstOrFail();
+            $remaining = $invoice->remainingAfterPayments($existing?->id);
+            $amount = BigDecimal::of((string) $validated['amount']);
+            if ($amount->isGreaterThan($remaining)) {
+                $label = $existing === null ? 'le reste à payer' : 'le maximum autorisé';
 
+                return redirect()->route('supplier-invoices.show', [
+                    'supplierInvoice' => $invoice,
+                    'modifier_paiement' => $existing?->id,
+                ])->withErrors([
+                    'amount' => 'Le montant saisi dépasse '.$label.' de '.number_format((float) (string) $remaining, 2, ',', ' ').' €.',
+                ])->withInput();
+            }
 
+            $validated['amount'] = (string) $amount->toScale(2, RoundingMode::HALF_UP);
+            if ($existing === null) {
+                $invoice->payments()->create($validated);
+            } else {
+                $existing->update($validated);
+            }
+            $invoice->refreshPaymentTotals();
 
-public function destroyPayment(
-    SupplierInvoice $supplierInvoice,
-    SupplierInvoicePayment $payment
-): RedirectResponse {
+            return redirect()->route('supplier-invoices.show', $invoice)->with('success',
+                $existing === null ? 'Le paiement fournisseur a bien été enregistré.' : 'Le paiement fournisseur a bien été modifié.');
+        });
+    }
 
-    $this->authorizeCompanyInvoice($supplierInvoice);
+    public function destroyPayment(SupplierInvoice $supplierInvoice, SupplierInvoicePayment $payment): RedirectResponse
+    {
+        $this->authorizeCompanyInvoice($supplierInvoice);
+        abort_unless($payment->supplier_invoice_id === $supplierInvoice->id, 404);
 
-    abort_unless(
-        $payment->supplier_invoice_id === $supplierInvoice->id,
-        404
-    );
+        $supplierInvoice->getConnection()->transaction(function () use ($supplierInvoice, $payment) {
+            $invoice = $this->lockPaymentInvoice($supplierInvoice);
+            $invoice->payments()->whereKey($payment->id)->firstOrFail()->delete();
+            $invoice->refreshPaymentTotals();
+        });
 
-    $payment->delete();
+        return redirect()->route('supplier-invoices.show', $supplierInvoice)->with('success', 'Le paiement a été supprimé.');
+    }
 
-    $supplierInvoice->refreshPaymentTotals();
+    private function lockPaymentInvoice(SupplierInvoice $invoice): SupplierInvoice
+    {
+        $locked = $invoice->newQuery()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+        $this->authorizeCompanyInvoice($locked);
 
-    return redirect()
-        ->route(
-            'supplier-invoices.show',
-            $supplierInvoice
-        )
-        ->with(
-            'success',
-            'Le paiement a été supprimé.'
-        );
-}
+        return $locked;
+    }
 
     /**
  * Génère le PDF de la facture fournisseur.

@@ -9,15 +9,13 @@ use SimpleDevis\Tools\SuperPdp\ClientCredentialsDiagnostic;
 use SimpleDevis\Tools\SuperPdp\DiagnosticFailure;
 use SimpleDevis\Tools\SuperPdp\DiagnosticProfile;
 use SimpleDevis\Tools\SuperPdp\RestrictedDiagnosticHandler;
+use Tests\Support\StandaloneDiagnosticTestCase;
 
 require_once dirname(__DIR__, 3).'/tools/support/SuperPdpClientCredentialsDiagnostic.php';
 
-// Intentionally PHPUnit's plain TestCase: never Tests\TestCase, app(), DB or migrations.
+uses(StandaloneDiagnosticTestCase::class);
+
 beforeEach(function () {
-    // Laravel tests run earlier may leave a flushed facade application behind.
-    // Prove this standalone diagnostic works without one, regardless of test order.
-    $this->previousFacadeApplication = Facade::getFacadeApplication();
-    Facade::setFacadeApplication(null);
     Config::allowStrayRequests(); // The SDK uses the test's locked Guzzle MockHandler sender.
     $this->text = implode("\n", [
         'APP_ENV=sandbox', 'SUPERPDP_ENVIRONMENT=sandbox', 'SUPERPDP_API_URL='.DiagnosticProfile::API,
@@ -32,7 +30,6 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    Facade::setFacadeApplication($this->previousFacadeApplication);
     Config::allowStrayRequests();
 });
 

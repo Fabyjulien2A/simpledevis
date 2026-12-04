@@ -4,6 +4,7 @@ namespace App\Services\SuperPdp\Verification;
 
 use App\Models\Company;
 use App\Models\Invoice;
+use App\Models\SuperPdpConnection;
 use App\Models\User;
 use App\Services\SuperPdp\Emission\EmissionJson;
 use App\Services\SuperPdp\FrenchDirectoryConsultationException;
@@ -31,6 +32,8 @@ final class ReadOnlyQualificationGateway
 
     private ?MockClient $mock = null;
 
+    public readonly ?array $credentialBinding;
+
     private function __construct(
         public readonly int $userId,
         public readonly int $invoiceId,
@@ -41,7 +44,12 @@ final class ReadOnlyQualificationGateway
         private readonly ?string $credentialError,
         #[\SensitiveParameter] ?string $token,
         ?array $responses,
+        ?SuperPdpConnection $connection = null,
+        private readonly ?Invoice $invoice = null,
     ) {
+        $this->credentialBinding = $connection !== null && $token !== null && $credentialError === null
+            ? $this->binding($connection)
+            : null;
         $this->public = new SuperPdpConnector;
         $this->authenticated = $token === null ? new SuperPdpConnector : SuperPdpConnector::withToken($token);
         if ($responses !== null) {
@@ -84,6 +92,7 @@ final class ReadOnlyQualificationGateway
     {
         $stored = $invoice->newQuery()->findOrFail($invoice->getKey());
         abort_unless($actor->exists && $stored->user_id === $actor->id, 403);
+        abort_unless($stored->isIssued(), 404);
         if (! in_array($environment, ['sandbox', 'production'], true)) {
             throw new VerificationReadException('unavailable', 'explicit_environment_required');
         }
@@ -97,8 +106,7 @@ final class ReadOnlyQualificationGateway
         $live = config('superpdp_verification.live_reads_enabled') === true;
         $clientId = config('services.superpdp.client_id');
         $clientId = is_string($clientId) ? $clientId : '';
-        $company = Company::on($stored->getConnectionName())->where('user_id', $actor->id)->first();
-        $connection = $company?->superPdpConnection()->first();
+        $connection = self::connectionFor($stored, $actor->id);
         $expectedId = $connection?->superpdp_company_id;
         $token = null;
         $error = null;
@@ -125,7 +133,42 @@ final class ReadOnlyQualificationGateway
             }
         }
 
-        return new self($actor->id, $stored->id, $expectedId, $environment, $clientId, $live, $error, $token, $responses);
+        return new self($actor->id, $stored->id, $expectedId, $environment, $clientId, $live, $error, $token, $responses, $connection, $stored);
+    }
+
+    private static function connectionFor(Invoice $invoice, int $userId): ?SuperPdpConnection
+    {
+        $company = Company::on($invoice->getConnectionName())->where('user_id', $userId)->first();
+        if (! in_array($invoice->getRawOriginal('company_id'), [null, $company?->id], true)) {
+            return null;
+        }
+
+        return $company?->superPdpConnection()->first();
+    }
+
+    private function binding(SuperPdpConnection $connection): array
+    {
+        return ['connection_id' => $connection->id, 'credential_sha256' => $connection->credentialGeneration(),
+            'company_id' => $connection->company_id, 'provider_company_id' => $connection->superpdp_company_id,
+            'environment' => $connection->environment, 'oauth_client_id' => $connection->oauth_client_id, 'api_url' => $connection->api_url,
+            'access_expires_at' => $connection->access_token_expires_at->timestamp];
+    }
+
+    public function credentialsAreCurrent(): bool
+    {
+        if ($this->credentialBinding === null || $this->invoice === null
+            || ($this->mock === null && config('superpdp_verification.live_reads_enabled') !== true)
+            || $this->environment !== config('services.superpdp.environment')
+            || $this->expectedClientId !== config('services.superpdp.client_id')
+            || $this->credentialBinding['api_url'] !== config('services.superpdp.api_url')) {
+            return false;
+        }
+
+        $invoice = $this->invoice->fresh();
+        $connection = $invoice?->user_id === $this->userId && $invoice->isIssued() ? self::connectionFor($invoice, $this->userId) : null;
+
+        return $connection !== null && $connection->status === 'connected' && ! $connection->tokenIsExpired()
+            && $this->binding($connection) === $this->credentialBinding;
     }
 
     public function directory(string $siren): VerificationObservation
@@ -189,6 +232,9 @@ final class ReadOnlyQualificationGateway
         }
         $this->lastResponse = null;
         try {
+            if ($authenticated && ! $this->credentialsAreCurrent()) {
+                throw new VerificationReadException('unavailable', 'oauth_binding_changed');
+            }
             $result = $operation();
             $response = $this->lastResponse;
             if ($response === null) {

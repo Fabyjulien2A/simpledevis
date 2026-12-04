@@ -78,6 +78,16 @@ it('accepts the supported rates and units', function (string $rate, string $unit
         ->and($result['items'][0]['line_total_ht'])->toBe('60.00');
 })->with(['20', '10', '5.5', '2.1'])->with(['C62', 'HUR', 'MTR']);
 
+it('preserves totals for standard VAT rates entered with trailing zeroes', function (string $rate, string $vat, string $total) {
+    $result = $this->service->prepare([array_replace($this->item, ['tva_rate' => $rate])]);
+
+    expect($result['items'][0]['tva_rate'])->toBe($rate)
+        ->and($result['totals'])->toBe(['total_ht' => '60.00', 'total_vat' => $vat, 'total_ttc' => $total]);
+})->with([
+    ['20.00', '12.00', '72.00'], ['10.00', '6.00', '66.00'],
+    ['5.50', '3.30', '63.30'], ['2.10', '1.26', '61.26'],
+]);
+
 it('keeps an explicit franchise without generating legal text', function () {
     $item = array_replace($this->item, [
         'vat_category' => 'E', 'tva_rate' => '0', 'exemption_reason_code' => 'VATEX-FR-FRANCHISE',

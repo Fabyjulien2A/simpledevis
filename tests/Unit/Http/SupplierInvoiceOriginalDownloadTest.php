@@ -15,12 +15,12 @@ use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\Senders\GuzzleSender;
 use Tests\Support\InMemorySuperPdpOAuthDatabase;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => new class extends GuzzleSender
     {
         protected function defaultHandlerStack(): HandlerStack
@@ -64,7 +64,6 @@ beforeEach(function () {
 afterEach(function () {
     Http::assertNothingSent();
     MockClient::destroyGlobal();
-    Config::setSenderResolver(static fn () => throw new LogicException('Network forbidden'));
     Model::setConnectionResolver($this->originalResolver);
 });
 

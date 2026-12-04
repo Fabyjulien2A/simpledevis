@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\SuperPdp\SuperPdpScopeMismatch;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -65,7 +66,7 @@ class SuperPdpConnection extends Model
         if (! in_array($environment, ['sandbox', 'production'], true)
             || $this->environment !== $environment || $clientId === '' || $this->oauth_client_id !== $clientId
             || $apiUrl === '' || $this->api_url !== $apiUrl) {
-            throw new \RuntimeException('Connexion OAuth non qualifiée pour cet environnement/client. Reconnectez votre entreprise.');
+            throw new SuperPdpScopeMismatch('Connexion OAuth non qualifiée pour cet environnement/client. Reconnectez votre entreprise.');
         }
     }
 
@@ -83,5 +84,10 @@ class SuperPdpConnection extends Model
     {
         return $this->status === 'connected'
             && ! empty($this->refresh_token);
+    }
+
+    public function credentialGeneration(): string
+    {
+        return hash('sha256', $this->getRawOriginal('access_token')."\0".$this->getRawOriginal('refresh_token'));
     }
 }

@@ -200,6 +200,24 @@ it('reconciles only a positive scoped remote match including exact original byte
     }
 })->with(['accepted', 'company', 'external', 'direction', 'hash', 'absent']);
 
+it('leaves a transmission uncertain when the document binding changes during reconciliation', function () {
+    $attempt = ($this->reserve)();
+    $this->transport->onSend = fn () => throw new RuntimeException('lost response');
+    ($this->dispatch)($attempt);
+    $this->transport->onOriginal = function () use ($attempt) {
+        expect(DB::transactionLevel())->toBe(0);
+        $newHash = str_repeat('b', 64);
+        $this->record->fresh()->forceFill(['cii_sha256' => $newHash])->save();
+        $attempt->fresh()->forceFill(['cii_sha256' => $newHash])->save();
+    };
+
+    $result = $this->service->reconcile($this->owner, $this->record, $attempt->id, 900);
+    expect($result->status)->toBe('unknown')
+        ->and($result->reconciliation)->toBeNull()
+        ->and($this->record->fresh()->provider_invoice_id)->toBeNull()
+        ->and($this->transport->calls)->toBe(1);
+});
+
 it('stores events idempotently and preserves payment states for all provider business events', function () {
     ($this->dispatch)(($this->reserve)());
     $before = $this->invoice->fresh()->getRawOriginal();
@@ -378,6 +396,50 @@ it('reconciles via SDK GET metadata and original content without posting again',
     expect(array_column($requests, 'method'))->toBe(['GET', 'GET'])->and($requests[1]['query'])->toBe(['format' => 'original'])
         ->and($this->transport->calls)->toBe(1);
 });
+
+it('locates an unknown deposit through bounded outgoing pages and rechecks the evidence before acceptance', function (string $case) {
+    $attempt = ($this->reserve)();
+    $this->transport->onSend = fn () => throw new RuntimeException('lost response');
+    ($this->dispatch)($attempt);
+    $remote = $this->transport->remote;
+    $other = ['id' => 901, 'external_id' => 'another-invoice'] + $remote;
+    $pages = match ($case) {
+        'matched', 'different original', 'pagination count changed', 'pagination skips rows' => [
+            ['data' => [$other], 'has_before' => true], ['data' => [$remote], 'has_before' => false],
+        ],
+        'ambiguous' => [['data' => [['id' => 901] + $remote, $remote], 'has_before' => false]],
+        'foreign' => [['data' => [['company_id' => 789] + $remote], 'has_before' => false]],
+        'inbound' => [['data' => [['direction' => 'in'] + $remote], 'has_before' => false]],
+        'not found' => [['data' => [$other], 'has_before' => false]],
+        'repeated page' => array_fill(0, 2, ['data' => [$other], 'has_before' => true]),
+        'budget' => array_map(fn ($row) => ['data' => [$row], 'has_before' => true], [$remote, ['id' => 899] + $other, ['id' => 898] + $other]),
+    };
+    $readsOriginal = in_array($case, ['matched', 'different original'], true);
+    $total = array_sum(array_map(fn ($page) => count($page['data']), $pages));
+    if (in_array($case, ['repeated page', 'budget', 'pagination skips rows'], true)) {
+        $total++;
+    }
+    $responses = array_map(fn ($page, $i) => MockResponse::make($page + [
+        'count' => $total + (int) ($case === 'pagination count changed' && $i > 0), 'has_after' => $i > 0,
+    ]), $pages, array_keys($pages));
+    if ($readsOriginal) {
+        $responses[] = MockResponse::make($remote);
+        $responses[] = MockResponse::make($case === 'matched' ? $this->document->xml : 'different document');
+    }
+    $sdk = new SdkTestEmissionTransport($responses);
+    $emission = new OutgoingEmission($this->gate, $sdk);
+    $result = $emission->reconcile($this->owner, $this->record, $attempt->id);
+
+    expect($result->status)->toBe($case === 'matched' ? 'accepted' : 'unknown')
+        ->and($result->provider_invoice_id)->toBe($case === 'matched' ? 900 : null)
+        ->and($sdk->requests())->toHaveCount(count($responses))
+        ->and(array_unique(array_column($sdk->requests(), 'method')))->toBe(['GET'])
+        ->and($sdk->requests()[0]['query'])->toBe(['direction' => 'out', 'order' => 'desc'])
+        ->and($this->transport->calls)->toBe(1)->and(ElectronicInvoiceAttempt::count())->toBe(1);
+    if (count($pages) > 1) {
+        expect($sdk->requests()[1]['query']['ending_before_id'])->toBe($pages[0]['data'][0]['id']);
+    }
+})->with(['matched', 'different original', 'ambiguous', 'foreign', 'inbound', 'not found', 'repeated page', 'budget', 'pagination count changed', 'pagination skips rows']);
 
 it('collects only outgoing SDK events and keeps pagination metadata', function () {
     ($this->dispatch)(($this->reserve)());

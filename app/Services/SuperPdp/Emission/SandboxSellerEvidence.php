@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SuperPdp\Emission;
 
+use App\Models\SuperPdpConnection;
 use InvalidArgumentException;
 use Saloon\Http\Response;
 
@@ -47,6 +48,21 @@ final readonly class SandboxSellerEvidence
     public function usesAccessToken(#[\SensitiveParameter] string $token): bool
     {
         return hash_equals($this->credentialFingerprint, hash('sha256', 'Bearer '.$token));
+    }
+
+    public function provenance(SuperPdpConnection $connection): array
+    {
+        if ($this->source !== 'live' || ! $this->usesAccessToken($connection->access_token)) {
+            throw new InvalidArgumentException('Live matching SDK receipt required.');
+        }
+        $path = match ($this->endpoint) {
+            'company' => '/companies/me', 'session' => '/oauth2_sessions/me', 'directory' => '/directory_entries',
+        };
+
+        return ['method' => 'GET', 'endpoint' => SandboxEmissionAuthorization::API_URL.$path, 'http_status' => 200,
+            'source' => $this->source, 'observed_at' => $this->observedAt, 'response_sha256' => $this->responseSha256,
+            'connection_id' => $connection->id, 'provider_company_id' => $connection->superpdp_company_id,
+            'credential_sha256' => hash('sha256', $connection->access_token)];
     }
 
     public function __debugInfo(): array

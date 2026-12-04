@@ -1,4 +1,6 @@
-<nav x-data="{ open: false }" class="bg-white dark:bg-gray-800 border-b border-gray-100 dark:border-gray-700">
+<nav x-data="{ open: false }" @keydown.escape="if (open) { open = false; $refs.toggle.focus() }"
+     aria-label="Navigation principale"
+     class="bg-white dark:bg-gray-800 border-b border-gray-100 dark:border-gray-700">
     <!-- Primary Navigation Menu -->
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div class="flex justify-between h-16">
@@ -9,15 +11,15 @@
         <img
             src="{{ asset('images/logo-1.png') }}"
             alt="SimpleDevis"
-            class="block h-20 w-auto"
+            class="block h-16 w-auto xl:h-20"
         >
     </a>
 </div>
                 <!-- Navigation Links -->
-                <div class="hidden space-x-8 sm:-my-px sm:ms-10 sm:flex">
+                <div class="hidden whitespace-nowrap lg:-my-px lg:ms-5 lg:flex lg:gap-4 xl:ms-10 xl:gap-8">
 
                     <x-nav-link :href="route('dashboard')" :active="request()->routeIs('dashboard')">
-                        {{ __('Dashboard') }}
+                        {{ __('Tableau de bord') }}
                     </x-nav-link>
 
                     <x-nav-link :href="route('clients.index')" :active="request()->routeIs('clients.*')">
@@ -54,11 +56,11 @@
             </div>
 
             <!-- Settings Dropdown -->
-            <div class="hidden sm:flex sm:items-center sm:ms-6">
+            <div class="hidden lg:ms-4 lg:flex lg:items-center xl:ms-6">
                 <x-dropdown align="right" width="48">
                     <x-slot name="trigger">
                         <button class="inline-flex items-center px-3 py-2 text-sm font-medium rounded-md text-gray-500 dark:text-gray-400 bg-white dark:bg-gray-800 hover:text-gray-700 dark:hover:text-gray-300 focus:outline-none transition">
-                            <div>{{ Auth::user()->name }}</div>
+                            <span class="max-w-24 truncate xl:max-w-40">{{ Auth::user()->name }}</span>
 
                             <div class="ms-1">
                                 <svg class="fill-current h-4 w-4" viewBox="0 0 20 20">
@@ -87,10 +89,11 @@
             </div>
 
             <!-- Hamburger -->
-            <div class="-me-2 flex items-center sm:hidden">
-                <button @click="open = ! open"
-                    class="p-2 rounded-md text-gray-400 hover:text-gray-500 hover:bg-gray-100 focus:outline-none transition">
-                    <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <div class="-me-2 flex items-center lg:hidden">
+                <button type="button" x-ref="toggle" @click="open = ! open" aria-label="Menu principal"
+                    aria-controls="app-navigation-mobile" aria-expanded="false" :aria-expanded="open.toString()"
+                    class="p-2 rounded-md text-gray-400 hover:text-gray-500 hover:bg-gray-100 focus-visible:ring-2 focus-visible:ring-indigo-600 transition">
+                    <svg aria-hidden="true" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path :class="{'hidden': open, 'inline-flex': ! open }"
                               class="inline-flex" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                               d="M4 6h16M4 12h16M4 18h16" />
@@ -104,7 +107,7 @@
     </div>
 
     <!-- Responsive Navigation Menu -->
-    <div :class="{'block': open, 'hidden': ! open}" class="hidden sm:hidden">
+    <div id="app-navigation-mobile" :class="{'block': open, 'hidden': ! open}" class="hidden lg:hidden">
         <div class="pt-2 pb-3 space-y-1">
 
             <x-responsive-nav-link :href="route('dashboard')" :active="request()->routeIs('dashboard')">
@@ -134,15 +137,18 @@
             <x-responsive-nav-link :href="route('company.edit')" :active="request()->routeIs('company.*')">
                 Entreprise
             </x-responsive-nav-link>
+            <x-responsive-nav-link :href="route('billing.index')" :active="request()->routeIs('billing.*')">
+                Abonnement
+            </x-responsive-nav-link>
 
         </div>
 
         <div class="pt-4 pb-1 border-t border-gray-200 dark:border-gray-600">
             <div class="px-4">
-                <div class="text-base font-medium text-gray-800 dark:text-gray-200">
+                <div class="break-all text-base font-medium text-gray-800 dark:text-gray-200">
                     {{ Auth::user()->name }}
                 </div>
-                <div class="text-sm text-gray-500">
+                <div class="break-all text-sm text-gray-500">
                     {{ Auth::user()->email }}
                 </div>
             </div>

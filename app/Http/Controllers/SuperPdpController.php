@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\SuperPdp\SandboxOAuthTokenRefresh;
+use App\Services\SuperPdp\SandboxOAuthUnavailable;
 use App\Services\SuperPdp\SuperPdpInvoiceService;
 use App\Services\SuperPdp\SuperPdpOAuthService;
 use Illuminate\Http\Client\RequestException;
@@ -21,7 +23,7 @@ class SuperPdpController extends Controller
     /**
      * Affiche la page de configuration SUPER PDP.
      */
-    public function index(): View
+    public function index(SandboxOAuthTokenRefresh $refresh): View
     {
         $company = auth()->user()->company;
 
@@ -32,6 +34,7 @@ class SuperPdpController extends Controller
         );
 
         $connection = $company->superPdpConnection;
+        $connectionState = $refresh->webStatus($connection) ?? $this->oauthService->productionWebStatus($connection);
 
         $receivedInvoicesCount = $company
             ->supplierInvoices()
@@ -40,8 +43,33 @@ class SuperPdpController extends Controller
         return view('electronic-invoicing.index', compact(
             'company',
             'connection',
+            'connectionState',
             'receivedInvoicesCount'
         ));
+    }
+
+    public function refreshConnection(Request $request, SandboxOAuthTokenRefresh $refresh): RedirectResponse
+    {
+        abort_unless($refresh->webAvailable(), 404);
+
+        $back = redirect()->route('electronic-invoicing.index', status: 303);
+        try {
+            $result = $refresh->runForWeb($request->user());
+        } catch (Throwable) {
+            return $back->with('error', 'Impossible de renouveler cette connexion SUPER PDP. Vérifiez son état dans cette page.');
+        }
+
+        if ($result['status'] === 'refused_or_uncertain') {
+            return $back->with('error', 'Le renouvellement SUPER PDP a échoué. Reconnectez votre entreprise pour autoriser de nouveau SimpleDevis.');
+        }
+
+        if (! $result['token_valid_for_documentary_test']) {
+            return $back->with('error', 'Le nouveau jeton SUPER PDP expire trop tôt. Réessayez dans un instant.');
+        }
+
+        return $back->with('success', $result['status'] === 'already_valid'
+            ? 'Votre connexion SUPER PDP est déjà active.'
+            : 'Votre connexion SUPER PDP a été renouvelée.');
     }
 
     /**
@@ -149,12 +177,13 @@ class SuperPdpController extends Controller
 
         $connection = $company->superPdpConnection;
 
-        if (! $connection || $connection->status !== 'connected') {
+        $sandbox = app()->environment('sandbox');
+        if (! $connection || (! $sandbox && $connection->status !== 'connected')) {
             return redirect()
                 ->route('electronic-invoicing.index')
                 ->with(
                     'error',
-                    'Connectez d’abord votre entreprise à SUPER PDP.'
+                    $sandbox ? SandboxOAuthUnavailable::RECONNECT : 'Connectez d’abord votre entreprise à SUPER PDP.'
                 );
         }
 
@@ -168,31 +197,22 @@ class SuperPdpController extends Controller
             return redirect()
                 ->route('supplier-invoices.index')
                 ->with('success', $message);
-        } catch (RequestException $exception) {
-            report($exception);
-
-            $message = $exception->response?->json('error_description')
-                ?? $exception->response?->json('error')
-                ?? 'SUPER PDP a refusé la récupération des factures.';
-
-            return redirect()
-                ->route('electronic-invoicing.index')
-                ->with('error', $message);
-        } catch (RuntimeException $exception) {
-            report($exception);
-
-            return redirect()
-                ->route('electronic-invoicing.index')
-                ->with('error', $exception->getMessage());
+        } catch (SandboxOAuthUnavailable $exception) {
+            return redirect()->route('electronic-invoicing.index')->with('error', $exception->getMessage());
         } catch (Throwable $exception) {
-            report($exception);
+            if ($sandbox) {
+                return redirect()->route('electronic-invoicing.index')->with('error', SandboxOAuthUnavailable::UNAVAILABLE);
+            }
+            logger()->warning('Synchronisation manuelle SUPER PDP impossible.', [
+                'connection_id' => $connection->id,
+                'error_type' => $exception::class,
+                'http_status' => $exception instanceof RequestException ? $exception->response->status() : null,
+            ]);
+            $message = $exception instanceof RequestException
+                ? 'SUPER PDP a refusé la récupération des factures.'
+                : 'Impossible de synchroniser les factures SUPER PDP.';
 
-            return redirect()
-                ->route('electronic-invoicing.index')
-                ->with(
-                    'error',
-                    'Impossible de synchroniser les factures SUPER PDP.'
-                );
+            return redirect()->route('electronic-invoicing.index')->with('error', $message);
         }
     }
 

@@ -7,6 +7,10 @@
 
     <div class="py-8">
         <div class="max-w-4xl mx-auto sm:px-6 lg:px-8">
+            @if(session('error'))
+                <p role="alert" class="mb-4 rounded-xl bg-amber-50 p-4 text-amber-900">{{ session('error') }}</p>
+            @endif
+
             <div class="rounded-xl bg-white p-6 shadow">
                 <form action="{{ route('clients.store') }}" method="POST">
                     @csrf

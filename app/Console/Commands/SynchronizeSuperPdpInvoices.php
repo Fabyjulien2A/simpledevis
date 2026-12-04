@@ -3,8 +3,11 @@
 namespace App\Console\Commands;
 
 use App\Models\SuperPdpConnection;
+use App\Services\SuperPdp\SandboxDatabaseIsolation;
+use App\Services\SuperPdp\SandboxOAuthUnavailable;
 use App\Services\SuperPdp\SuperPdpInvoiceService;
 use Illuminate\Console\Command;
+use Illuminate\Http\Client\RequestException;
 use Throwable;
 
 class SynchronizeSuperPdpInvoices extends Command
@@ -12,7 +15,7 @@ class SynchronizeSuperPdpInvoices extends Command
     /**
      * Nom de la commande Artisan.
      */
-    protected $signature = 'superpdp:sync-invoices';
+    protected $signature = 'superpdp:sync-invoices {--scheduled : Applique le budget de la tâche planifiée}';
 
     /**
      * Description affichée dans php artisan list.
@@ -23,27 +26,34 @@ class SynchronizeSuperPdpInvoices extends Command
     public function handle(
         SuperPdpInvoiceService $invoiceService
     ): int {
-        $connections = SuperPdpConnection::query()
-            ->where('status', 'connected')
-            ->where('reception_enabled', true)
-            ->whereNotNull('access_token')
-            ->get();
-
-        if ($connections->isEmpty()) {
-            $this->info(
-                'Aucune connexion SUPER PDP active.'
-            );
+        $scheduled = (bool) $this->option('scheduled');
+        if ($scheduled && config('services.superpdp.reception_schedule_enabled') !== true) {
+            $this->info('Réception automatique SUPER PDP désactivée.');
 
             return self::SUCCESS;
         }
+        $pageBudget = $scheduled ? max(1, min(10, (int) config('services.superpdp.reception_schedule_max_pages', 1))) : null;
+        $sandbox = app()->environment('sandbox');
+        if ($sandbox) {
+            SandboxDatabaseIsolation::assertConfiguredScope();
+        }
+        $query = SuperPdpConnection::query()
+            ->where('status', 'connected')
+            ->where('reception_enabled', true);
+        $connections = ($sandbox
+            ? $query->where('environment', 'sandbox')
+            : $query->whereNotNull('access_token'))->lazyById();
 
         $totalSynchronized = 0;
         $failedConnections = 0;
+        $attemptedConnections = 0;
 
         foreach ($connections as $connection) {
+            $attemptedConnections++;
             try {
                 $count = $invoiceService->synchronize(
-                    $connection
+                    $connection,
+                    $pageBudget,
                 );
 
                 $totalSynchronized += $count;
@@ -58,17 +68,21 @@ class SynchronizeSuperPdpInvoices extends Command
             } catch (Throwable $exception) {
                 $failedConnections++;
 
-                report($exception);
+                if ($sandbox) {
+                    $message = $exception instanceof SandboxOAuthUnavailable
+                        ? $exception->getMessage()
+                        : SandboxOAuthUnavailable::UNAVAILABLE;
+                    logger()->warning($message, ['connection_id' => $connection->id, 'company_id' => $connection->company_id]);
+                    $this->error("Entreprise {$connection->company_id} : {$message}");
 
-                logger()->error(
-                    'Échec de la synchronisation automatique SUPER PDP.',
-                    [
-                        'connection_id' => $connection->id,
-                        'company_id' => $connection->company_id,
-                        'exception' => $exception->getMessage(),
-                    ]
-                );
-
+                    continue;
+                }
+                logger()->error('Échec de la synchronisation automatique SUPER PDP.', [
+                    'connection_id' => $connection->id,
+                    'company_id' => $connection->company_id,
+                    'error_type' => $exception::class,
+                    'http_status' => $exception instanceof RequestException ? $exception->response->status() : null,
+                ]);
                 $this->error(
                     sprintf(
                         'Entreprise %s : synchronisation échouée.',
@@ -76,6 +90,12 @@ class SynchronizeSuperPdpInvoices extends Command
                     )
                 );
             }
+        }
+
+        if ($attemptedConnections === 0) {
+            $this->info('Aucune connexion SUPER PDP active.');
+
+            return self::SUCCESS;
         }
 
         $this->newLine();

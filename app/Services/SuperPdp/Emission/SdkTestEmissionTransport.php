@@ -5,13 +5,14 @@ namespace App\Services\SuperPdp\Emission;
 use Bluerock\SuperPdp\Requests\InvoiceEvents\ListInvoiceEventsRequest;
 use Bluerock\SuperPdp\Requests\Invoices\CreateInvoiceRequest;
 use Bluerock\SuperPdp\Requests\Invoices\GetInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Invoices\ListInvoicesRequest;
 use Bluerock\SuperPdp\SuperPdpConnector;
 use RuntimeException;
 use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 
 /** Adaptateur SDK strictement réservé à testing et à des réponses en mémoire. */
-final class SdkTestEmissionTransport implements EmissionTransport
+final class SdkTestEmissionTransport implements EmissionTransport, OutgoingInvoiceInventory
 {
     private SuperPdpConnector $connector;
 
@@ -22,7 +23,7 @@ final class SdkTestEmissionTransport implements EmissionTransport
         $this->assertTesting();
         foreach ($responses as $key => $response) {
             if (! $response instanceof MockResponse || (! is_int($key)
-                && ! in_array($key, [GetInvoiceRequest::class, CreateInvoiceRequest::class, ListInvoiceEventsRequest::class], true))) {
+                && ! in_array($key, [GetInvoiceRequest::class, CreateInvoiceRequest::class, ListInvoiceEventsRequest::class, ListInvoicesRequest::class], true))) {
                 throw new RuntimeException('Réponses en mémoire uniquement, sans fixture enregistrable ni callback.');
             }
         }
@@ -51,6 +52,17 @@ final class SdkTestEmissionTransport implements EmissionTransport
         $response = $this->connector->invoice()->show($invoiceId);
         if ($response->status() !== 200) {
             throw new RuntimeException('Lecture distante incertaine.');
+        }
+
+        return EmissionJson::object($response->body());
+    }
+
+    public function outgoingPage(?int $before, int $limit): array
+    {
+        $this->assertTesting();
+        $response = $this->connector->invoice()->index(direction: 'out', order: 'desc', endingBeforeId: $before, limit: $limit);
+        if ($response->status() !== 200) {
+            throw new RuntimeException('Inventaire distant indisponible.');
         }
 
         return EmissionJson::object($response->body());

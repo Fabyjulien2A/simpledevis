@@ -9,13 +9,13 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use Saloon\Config;
 use Tests\Support\InMemorySuperPdpOAuthDatabase;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => throw new LogicException('Network forbidden'));
     $this->originalResolver = Model::getConnectionResolver();
     $this->memory = new InMemorySuperPdpOAuthDatabase;

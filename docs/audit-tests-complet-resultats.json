@@ -1,0 +1,217 @@
+{
+  "normal": {
+    "tests": 4966,
+    "assertions": 32518,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "junit_invalid_utf8_bytes": 6,
+    "junit_seconds": 1128.268,
+    "versions": "PHPUnit 11.5.50 using PHP 8.2.12 (cli) on WINNT",
+    "discovered": 4966,
+    "finished_events": 4966,
+    "affected_tests_by_issue": {
+      "Deprecation": 86
+    },
+    "outcomes": {
+      "passed": 4966
+    },
+    "event_issues": {
+      "Deprecation": 308
+    },
+    "identified_deprecations": {
+      "BigDecimal::stripTrailingZeros": 308
+    },
+    "php_exit_code": 0,
+    "php_peak_bytes": 450887680,
+    "process_seconds": 1136.09
+  },
+  "aleatoire": {
+    "tests": 4966,
+    "assertions": 32518,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "junit_invalid_utf8_bytes": 6,
+    "junit_seconds": 1142.831,
+    "versions": "PHPUnit 11.5.50 using PHP 8.2.12 (cli) on WINNT",
+    "discovered": 4966,
+    "finished_events": 4966,
+    "affected_tests_by_issue": {
+      "Deprecation": 86
+    },
+    "outcomes": {
+      "passed": 4966
+    },
+    "event_issues": {
+      "Deprecation": 308
+    },
+    "identified_deprecations": {
+      "BigDecimal::stripTrailingZeros": 308
+    },
+    "php_exit_code": 0,
+    "php_peak_bytes": 448790528,
+    "process_seconds": 1151.32
+  },
+  "cibles": [
+    {
+      "tests": 189,
+      "assertions": 1813,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0,
+      "junit_invalid_utf8_bytes": 0,
+      "junit_seconds": 79.261
+    },
+    {
+      "tests": 268,
+      "assertions": 2747,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0,
+      "junit_invalid_utf8_bytes": 0,
+      "junit_seconds": 322.294
+    }
+  ],
+  "historique": {
+    "correspondances": {
+      "Exacte": 193,
+      "Equivalent OAuth": 5
+    },
+    "normal": {
+      "passed": 198
+    },
+    "aleatoire": {
+      "passed": 198
+    },
+    "par_cause": {
+      "Contrôle de périmètre sandbox levé avant le rendu": {
+        "normal": {
+          "passed": 7
+        },
+        "aleatoire": {
+          "passed": 7
+        }
+      },
+      "Façade Validator liée à un conteneur sans binding validator": {
+        "normal": {
+          "passed": 38
+        },
+        "aleatoire": {
+          "passed": 38
+        }
+      },
+      "Fixture sandbox historique incompatible avec le périmètre et le modèle OAuth": {
+        "normal": {
+          "passed": 33
+        },
+        "aleatoire": {
+          "passed": 33
+        }
+      },
+      "Mock Saloon PendingRequest sans méthode typée": {
+        "normal": {
+          "passed": 44
+        },
+        "aleatoire": {
+          "passed": 44
+        }
+      },
+      "Résolveur Saloon global résiduel": {
+        "normal": {
+          "passed": 70
+        },
+        "aleatoire": {
+          "passed": 70
+        }
+      },
+      "Stockage de test hors du chroot Dompdf": {
+        "normal": {
+          "passed": 6
+        },
+        "aleatoire": {
+          "passed": 6
+        }
+      }
+    }
+  },
+  "empreintes_sources": {
+    "normal": "327865fe9de6172566e25a1014a6ee334ba4cb0571300ed7e227a73a320da435",
+    "aleatoire": "327865fe9de6172566e25a1014a6ee334ba4cb0571300ed7e227a73a320da435"
+  },
+  "memes_identites_normal_aleatoire": true,
+  "categories": {
+    "Autres fonctions et socle": {
+      "normal": {
+        "passed": 246
+      },
+      "aleatoire": {
+        "passed": 246
+      }
+    },
+    "Annuaire, routage et vérification des parties": {
+      "normal": {
+        "passed": 581
+      },
+      "aleatoire": {
+        "passed": 581
+      }
+    },
+    "Facturation, devis, parties et avoirs": {
+      "normal": {
+        "passed": 523
+      },
+      "aleatoire": {
+        "passed": 523
+      }
+    },
+    "CII, qualification et préparation": {
+      "normal": {
+        "passed": 1972
+      },
+      "aleatoire": {
+        "passed": 1972
+      }
+    },
+    "Émission et dépôt": {
+      "normal": {
+        "passed": 601
+      },
+      "aleatoire": {
+        "passed": 601
+      }
+    },
+    "PDF, logos, courriel et téléchargement": {
+      "normal": {
+        "passed": 177
+      },
+      "aleatoire": {
+        "passed": 177
+      }
+    },
+    "Réception et suivi": {
+      "normal": {
+        "passed": 159
+      },
+      "aleatoire": {
+        "passed": 159
+      }
+    },
+    "OAuth et diagnostics OAuth": {
+      "normal": {
+        "passed": 404
+      },
+      "aleatoire": {
+        "passed": 404
+      }
+    },
+    "Périmètre sandbox et outils hors ligne": {
+      "normal": {
+        "passed": 303
+      },
+      "aleatoire": {
+        "passed": 303
+      }
+    }
+  }
+}

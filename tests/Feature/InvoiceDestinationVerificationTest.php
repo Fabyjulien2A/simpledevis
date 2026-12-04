@@ -159,6 +159,23 @@ it('accepts only a coherent fresh archived live proof and keeps emission disable
     expect(app(EmissionTransport::class))->toBeInstanceOf(DisabledEmissionTransport::class);
 });
 
+it('reuses a matching fresh destination without renewing the evidence deadline or creating a report', function () {
+    $this->audit->storeDestination($this->owner, $this->invoice, ($this->liveReport)());
+    config(['superpdp_verification.destination_demo' => null, 'superpdp_verification.destination_live_reads_enabled' => true]);
+    $mock = MockClient::global([]);
+    $before = ($this->storedReport)();
+    $files = Storage::disk('invoice_cii')->allFiles();
+    $this->travel(5)->minutes();
+
+    ($this->postCheck)()->assertRedirect();
+    expect(($this->storedReport)())->toBe($before)
+        ->and(Storage::disk('invoice_cii')->allFiles())->toBe($files);
+    $mock->assertNothingSent();
+
+    $this->travel(10)->minutes();
+    expect($this->service->latest($this->owner, $this->invoice)['status'])->toBe('expired');
+});
+
 it('expires evidence at the configured validity boundary without network', function () {
     $report = ($this->liveReport)();
     $this->audit->storeDestination($this->owner, $this->invoice, $report);

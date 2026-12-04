@@ -22,7 +22,7 @@
 <body class="bg-slate-50 text-slate-900 antialiased">
 
             <div class="bg-indigo-600 text-white text-center text-sm py-2 px-4">
-    🚀 SimpleDevis vous prépare aux évolutions de la facturation électronique 2026 — 
+    Facturation électronique : le calendrier de la réforme et les fonctions disponibles dans SimpleDevis.
     <a href="{{ route('reforme') }}" class="underline font-semibold">
         En savoir plus
     </a>
@@ -30,19 +30,19 @@
 
     {{-- NAV --}}
     <header class="sticky top-0 z-50 border-b border-slate-200/80 bg-white/90 backdrop-blur">
-    <div class="mx-auto flex max-w-7xl items-center justify-between px-4 py-4 sm:px-6">
-        <a href="{{ url('/') }}" class="flex items-center gap-2 shrink-0">
+    <div class="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-4 sm:px-6">
+        <a href="{{ url('/') }}" class="flex min-w-0 items-center">
             <img
     src="{{ asset('images/logo-1.png') }}"
     alt="SimpleDevis"
-    class="h-25 sm:h-24 lg:h-28 w-auto object-contain"
+    class="h-16 w-auto max-w-full object-contain sm:h-24 lg:h-28"
 />
 
     
 
         </a>
 
-        <nav class="flex items-center gap-2 sm:gap-4">
+        <nav class="flex shrink-0 items-center gap-2 sm:gap-4">
             <a href="{{ route('pricing') }}"
                class="hidden text-sm font-medium text-slate-600 transition hover:text-slate-900 sm:inline-flex">
                 Tarifs

@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\Invoice;
+use App\Models\Quote;
 use App\Models\User;
 use App\Services\InvoiceLogoArchive;
 use App\Services\SuperPdp\InvoiceEmissionContext;
@@ -267,4 +268,79 @@ it('identifies incomplete line fields using plain language', function () {
     $this->post(route('invoices.electronic-summary'), $this->payload)->assertOk()
         ->assertSee('Ligne 1 — traitement de TVA : choisissez un traitement de TVA parmi les choix proposés.')
         ->assertDontSee('items.0.tax_treatment')->assertDontSee('field is required');
+});
+
+it('determines the ordinary billing route from saved facts and never sends the invoice', function (
+    string $sellerCountry, string $buyerCountry, string $buyerType, string $decision, string $heading,
+) {
+    $this->company->update(['country_code' => $sellerCountry]);
+    $this->client->update(['country_code' => $buyerCountry, 'client_type' => $buyerType]);
+    $payload = ['billing_mode' => Invoice::BILLING_AUTOMATIC] + array_diff_key($this->payload, ['emission_profile' => true]);
+    $this->get(route('invoices.create'))->assertOk()->assertDontSee('type 380')->assertDontSee('name="emission_profile"', false);
+    $this->post(route('invoices.electronic-summary'), $payload)->assertOk()
+        ->assertSee('data-billing-decision="'.$decision.'"', false)->assertSee($heading);
+
+    $this->post(route('invoices.store'), ['action' => 'draft'] + $payload)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    expect($invoice->emission_profile)->toBe($decision === 'electronic' ? InvoiceEmissionContext::PROFILE : null)
+        ->and($invoice->emission_context)->toBeNull()->and($invoice->reportingAssessments()->exists())->toBeFalse();
+
+    if ($decision === 'unsupported') {
+        $this->post(route('invoices.finalize', $invoice))->assertSessionHasErrors('billing_mode');
+        expect($invoice->fresh()->isDraft())->toBeTrue();
+
+        return;
+    }
+
+    $this->post(route('invoices.finalize', $invoice))->assertSessionHasNoErrors();
+    expect($invoice->fresh()->isIssued())->toBeTrue()->and($invoice->fresh()->sent_to_pdp_at)->toBeNull();
+})->with([
+    ['FR', 'FR', 'professional', 'electronic', 'Facturation électronique B2B France'],
+    ['FR', 'FR', 'individual', 'classic', 'Facture classique · e-reporting à vérifier'],
+    ['FR', 'BE', 'professional', 'classic', 'Facture classique · e-reporting à vérifier'],
+    ['BE', 'FR', 'professional', 'unsupported', 'Cas actuellement non pris en charge'],
+]);
+
+it('requires missing facts before automatic finalization and preserves an explicit PDF choice', function () {
+    $this->company->update(['country_code' => null]);
+    $payload = ['billing_mode' => Invoice::BILLING_AUTOMATIC] + array_diff_key($this->payload, ['emission_profile' => true]);
+    $this->post(route('invoices.electronic-summary'), $payload)->assertOk()
+        ->assertSee('data-billing-decision="information"', false)->assertSee(route('company.edit'), false);
+    $this->post(route('invoices.store'), ['action' => 'issue'] + $payload)->assertSessionHasErrors('billing_mode');
+    expect(Invoice::count())->toBe(0);
+    $this->post(route('invoices.store'), ['action' => 'draft', 'billing_pdf' => '1'] + $payload)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    expect($invoice->billing_mode)->toBe(Invoice::BILLING_PDF)->and($invoice->emission_profile)->toBeNull();
+    $this->company->update(['country_code' => 'FR']);
+    $this->post(route('invoices.finalize', $invoice))->assertSessionHasNoErrors();
+    expect($invoice->fresh()->isIssued())->toBeTrue()->and($invoice->fresh()->emission_profile)->toBeNull();
+});
+
+it('rechecks the current party facts at finalization without silently switching an electronic draft to PDF', function () {
+    $payload = ['billing_mode' => Invoice::BILLING_AUTOMATIC] + array_diff_key($this->payload, ['emission_profile' => true]);
+    $this->post(route('invoices.store'), ['action' => 'draft'] + $payload)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    $this->client->update(['client_type' => 'individual']);
+    $this->post(route('invoices.finalize', $invoice))->assertSessionHasErrors('billing_mode');
+    expect($invoice->fresh()->isDraft())->toBeTrue()->and($invoice->fresh()->emission_profile)->toBe(InvoiceEmissionContext::PROFILE);
+});
+
+it('uses the same electronic profile after explicitly completing the converted quote lines', function () {
+    $quote = Quote::create([
+        'user_id' => $this->owner->id, 'client_id' => $this->client->id, 'quote_number' => 'DEV-PROFIL',
+        'date' => '2026-11-07', 'status' => 'brouillon', 'subtotal_ht' => '100', 'total_tva' => '20', 'total_ttc' => '120',
+    ]);
+    $quote->items()->create([
+        'description' => 'Prestation', 'quantity' => '1', 'unit_price_ht' => '100', 'tva_rate' => '20', 'line_total_ht' => '100',
+    ]);
+    $this->post(route('quotes.convertToInvoice', $quote), ['billing_mode' => Invoice::BILLING_AUTOMATIC])->assertRedirect();
+    $invoice = $quote->invoice()->sole();
+    $this->get(route('invoices.show', $invoice))->assertOk()->assertSee('data-billing-decision="information"', false);
+    expect($invoice->emission_profile)->toBeNull()->and($invoice->items()->sole()->vat_category)->toBeNull();
+    $payload = ['billing_mode' => Invoice::BILLING_AUTOMATIC] + array_diff_key($this->payload, ['emission_profile' => true]);
+    $this->put(route('invoices.update', $invoice), $payload)->assertSessionHasNoErrors();
+    expect($invoice->fresh()->calculation_version)->toBe('decimal-v1')
+        ->and($invoice->fresh()->emission_profile)->toBe(InvoiceEmissionContext::PROFILE);
+    $this->post(route('invoices.finalize', $invoice))->assertSessionHasNoErrors();
+    expect($invoice->fresh()->isIssued())->toBeTrue()->and($invoice->fresh()->sent_to_pdp_at)->toBeNull();
 });

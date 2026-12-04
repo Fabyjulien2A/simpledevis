@@ -20,13 +20,15 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Saloon\Config;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\Support\SuperPdpPayloadFixture;
+
+uses(IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     expect(config('database.default'))->toBe('sqlite')->and(config('database.connections.sqlite.database'))->toBe(':memory:');
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(fn () => throw new LogicException('SDK forbidden'));
     $transport = $this->createMock(EmissionTransport::class);
     foreach (['mode', 'send', 'lookup', 'original', 'events'] as $method) {
@@ -148,8 +150,6 @@ beforeEach(function () {
 
 afterEach(function () {
     Http::assertNothingSent();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     Carbon::setTestNow();
     expect($this->invoice->fresh()->getRawOriginal())->toBe($this->invoiceBefore);
 });
@@ -158,7 +158,8 @@ it('shows eligible reservation blocked preparation and explicit confirmation wit
     $files = ($this->snapshot)();
     DB::connection()->beforeExecuting(fn ($sql) => preg_match('/^\s*select\b/i', $sql) ?: throw new LogicException('No SQL writes'));
     $response = $this->get(route('invoices.show', $this->invoice))->assertOk()->assertDontSee('Envoyer électroniquement')
-        ->assertSee('Aucune émission demandée.')->assertSee('Le transport web reste fermé')->assertDontSee('OFFLINE-SECRET');
+        ->assertSee('Aucune émission demandée.')->assertSee('Le transport web reste fermé')->assertDontSee('OFFLINE-SECRET')
+        ->assertDontSee('Suivi de la facturation électronique')->assertDontSee('Synchroniser les statuts');
     $xpath = function (string $html): DOMXPath {
         $dom = new DOMDocument;
         @$dom->loadHTML('<?xml encoding="UTF-8">'.$html);
@@ -169,6 +170,7 @@ it('shows eligible reservation blocked preparation and explicit confirmation wit
     $x = $xpath($response->getContent());
     $readiness = $response->viewData('emissionReadiness');
     expect($readiness['can_send'])->toBeFalse()
+        ->and($readiness['can_confirm'])->toBeFalse()
         ->and($x->query($section.'//form')->length)->toBe(0)
         ->and($x->query($section.'//p[@id="electronic-emission-closed"]')->length)->toBe(1)
         ->and($x->query($section.'//a[@href="'.route('invoices.electronic-preparation', $this->invoice).'"]')->length)->toBe(1);
@@ -192,6 +194,7 @@ it('shows eligible reservation blocked preparation and explicit confirmation wit
 
     $readiness['can_send'] = false;
     $readiness['status']['state'] = 'pending';
+    $readiness['can_confirm'] = true;
     $uuid = (string) Str::uuid();
     session()->put('emission_confirmation.'.$this->invoice->id, [
         'uuid' => $uuid, 'token' => 'OFFLINE-CONFIRMATION', 'expires_at' => now()->addMinutes(5)->timestamp,
@@ -268,6 +271,24 @@ it('labels test deposits as simulations and hides records from a different provi
     $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Simulation de dépôt acceptée')->assertSee('Simulation uniquement');
     $this->connection->update(['superpdp_company_id' => 456]);
     $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Historique d’émission à examiner')->assertDontSee('Simulation de dépôt acceptée');
+});
+
+it('opens an issued invoice with an accepted register when the sandbox status scope is incompatible', function () {
+    ($this->record)('accepted');
+    config(['superpdp_sandbox.outgoing_status_read_enabled' => true]);
+    DB::connection()->beforeExecuting(function ($sql) {
+        if (! preg_match('/^\s*select\b/i', $sql) || str_contains($sql, 'electronic_invoice_statuses')) {
+            throw new LogicException('Only ordinary invoice reads are permitted');
+        }
+    });
+
+    $this->get(route('invoices.show', $this->invoice))->assertOk()
+        ->assertSee('Dépôt accepté par SUPER PDP')
+        ->assertDontSee('Envoi bloqué.')->assertDontSee('L’envoi est bloqué.')
+        ->assertDontSee('Suivi de la facturation électronique')
+        ->assertDontSee('Synchroniser les statuts');
+    $this->post(route('invoices.sync-electronic-statuses', $this->invoice), ['_token' => $this->csrf])
+        ->assertSessionHas('error', 'Synchronisation des statuts temporairement indisponible.');
 });
 
 it('throttles repeated confirmed preflights without reserving a dispatch', function () {

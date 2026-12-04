@@ -1,6 +1,5 @@
 <!DOCTYPE html>
 <html lang="fr">
-<html lang="fr">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -62,7 +61,7 @@
             </h1>
 
             <p class="mx-auto mt-5 max-w-2xl text-lg leading-8 text-slate-600">
-                Commence gratuitement, teste l’outil à ton rythme et passe à l’offre Pro quand tu veux aller plus vite et gérer ton activité sans limite.
+                Commence gratuitement et passe à l’offre Pro quand tu veux créer davantage de clients, de devis et de factures.
             </p>
 
             <div class="mt-8 flex flex-wrap items-center justify-center gap-6 text-sm text-slate-500">
@@ -117,17 +116,14 @@
                         <li class="flex items-center justify-center gap-2">
                             <span class="text-emerald-500">✓</span> PDF inclus
                         </li>
-                        <li class="flex items-center justify-center gap-2">
-                            <span class="text-emerald-500">✓</span> Support basique
-                        </li>
                     </ul>
                 </div>
 
                 <a
-                    href="{{ route('register') }}"
+                    href="{{ auth()->check() ? route('dashboard') : route('register') }}"
                     class="mt-10 rounded-2xl border border-slate-200 py-3 text-center text-sm font-semibold text-slate-900 transition hover:bg-slate-100"
                 >
-                    Commencer gratuitement
+                    {{ auth()->check() ? 'Ouvrir mon espace' : 'Commencer gratuitement' }}
                 </a>
             </div>
 
@@ -152,10 +148,6 @@
                         <span class="text-lg text-slate-500">/mois</span>
                     </div>
 
-                    <p class="mt-3 text-center text-sm font-semibold text-blue-700">
-                        Le plus choisi par les indépendants 🚀
-                    </p>
-
                     <ul class="mt-8 space-y-4 text-sm text-slate-700">
                         <li class="flex items-center justify-center gap-2">
                             <span class="text-blue-600">✓</span> Clients illimités
@@ -167,30 +159,24 @@
                             <span class="text-blue-600">✓</span> Factures illimitées
                         </li>
                         <li class="flex items-center justify-center gap-2">
-                            <span class="text-blue-600">✓</span> Suivi des paiements
+                            <span class="text-blue-600">✓</span> Suivi des paiements, comme dans Découverte
                         </li>
                         <li class="flex items-center justify-center gap-2">
-                            <span class="text-blue-600">✓</span> Dashboard complet
+                            <span class="text-blue-600">✓</span> Tableau de bord
                         </li>
                         <li class="flex items-center justify-center gap-2">
-                            <span class="text-blue-600">✓</span> PDF professionnels
-                        </li>
-                        <li class="flex items-center justify-center gap-2">
-                            <span class="text-blue-600">✓</span> Support prioritaire
+                            <span class="text-blue-600">✓</span> PDF inclus
                         </li>
                     </ul>
                 </div>
 
                 @auth
-                    <form action="{{ route('billing.subscribe', 'pro') }}" method="POST">
-                        @csrf
-                        <button
-                            type="submit"
-                            class="mt-10 w-full rounded-2xl bg-blue-600 py-3 text-sm font-semibold text-white shadow-lg shadow-blue-600/30 transition hover:bg-blue-700"
-                        >
-                            Passer en Pro
-                        </button>
-                    </form>
+                    <a
+                        href="{{ route('billing.index', ['plan' => 'pro']) }}"
+                        class="mt-10 rounded-2xl bg-blue-600 py-3 text-center text-sm font-semibold text-white shadow-lg shadow-blue-600/30 transition hover:bg-blue-700"
+                    >
+                        Voir mon abonnement
+                    </a>
                 @else
                     <a
                         href="{{ route('register', ['plan' => 'pro']) }}"
@@ -227,7 +213,7 @@
             <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                 <h3 class="font-semibold text-slate-900">La formule gratuite suffit-elle pour tester ?</h3>
                 <p class="mt-2 text-slate-500">
-                    Oui, elle est idéale pour découvrir l’outil avant de passer à la version complète.
+                    Oui, tu peux créer tes premiers devis et factures, télécharger leurs PDF et suivre tes règlements.
                 </p>
             </div>
         </div>

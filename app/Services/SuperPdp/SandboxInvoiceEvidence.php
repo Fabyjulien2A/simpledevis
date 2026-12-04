@@ -21,6 +21,18 @@ final class SandboxInvoiceEvidence
     public function record(User $actor, Invoice $invoice, SandboxSellerEvidence $company,
         SandboxSellerEvidence $session, SandboxSellerEvidence $directory, SandboxSellerEvidence $buyerDirectory): array
     {
+        $report = $this->sellerReport($actor, $invoice, $company, $session, $directory);
+        $buyerCompany = Company::on($invoice->getConnectionName())->where('user_id', 4)->findOrFail(4);
+        $report = $this->withBuyer($report, $buyerDirectory, $buyerCompany->superPdpConnection()->sole());
+        unset($report['checks']['seller_directory']);
+        $report['audit_reference'] = app(VerificationAuditStore::class)->store($actor, $invoice, $report);
+
+        return $report;
+    }
+
+    public function sellerReport(User $actor, Invoice $invoice, SandboxSellerEvidence $company,
+        SandboxSellerEvidence $session, SandboxSellerEvidence $directory): array
+    {
         SandboxInvoiceProfile::assertRuntime();
         $stored = $invoice->newQuery()->findOrFail($invoice->id);
         abort_unless($actor->exists && auth()->id() === 3 && $actor->id === 3 && $stored->user_id === 3 && SandboxInvoiceProfile::is($stored), 403);
@@ -32,16 +44,10 @@ final class SandboxInvoiceEvidence
         $seller = app(SellerEmissionQualification::class)->assessSandbox($context, $localCompany, $connection, $company, $session, $directory);
         $credentials = $company->usesAccessToken((string) $connection->access_token)
             && $session->usesAccessToken((string) $connection->access_token) && $directory->usesAccessToken((string) $connection->access_token);
-        $buyerCompany = Company::on($stored->getConnectionName())->where('user_id', 4)->findOrFail(4);
-        $buyerAssessment = $this->assessBuyer($buyerDirectory, $buyerCompany->superPdpConnection()->sole());
-        $buyer = $buyerAssessment['status'] === 'matched';
         $sellerPassed = $seller['checks_passed_for_simulation'] && $credentials;
-        $check = fn ($passed, $proof) => ['status' => $passed ? 'passed' : 'refused', 'source' => $proof->source,
-            'verified' => $passed && $proof->source === 'live', 'response_sha256' => $proof->responseSha256,
-            'observed_at' => $proof->observedAt];
-        $report = ['schema_version' => 1, 'kind' => self::KIND, 'id' => (string) Str::uuid(),
+        return ['schema_version' => 1, 'kind' => self::KIND, 'id' => (string) Str::uuid(),
             'user_id' => 3, 'invoice_id' => $stored->id, 'emission_profile' => SandboxInvoiceProfile::PROFILE,
-            'status' => $sellerPassed && $buyer ? 'passed' : 'refused', 'emission_ready' => false, 'ready_for_emission' => false,
+            'status' => $sellerPassed ? 'pending_buyer' : 'refused', 'emission_ready' => false, 'ready_for_emission' => false,
             'checked_at' => now()->toIso8601String(), 'expected_environment' => 'sandbox',
             'expected_provider_company_id' => 18172, 'expected_oauth_client_id' => $connection->oauth_client_id,
             'expected_api_url' => Emission\SandboxEmissionAuthorization::API_URL,
@@ -51,11 +57,25 @@ final class SandboxInvoiceEvidence
             'oauth_credential_sha256' => hash('sha256', (string) $connection->access_token),
             'buyer_destination' => ['provider_company_id' => 18171, 'identity' => ['number_scheme' => 'sandbox', 'number' => '000000001'],
                 'address' => ['scheme' => '0225', 'value' => '315143296_18171']],
-            'checks' => ['seller_identity' => $check($sellerPassed, $company), 'seller_session' => $check($sellerPassed, $session),
-                'buyer_destination' => $check($buyer, $buyerDirectory) + ['assessment' => $buyerAssessment]]];
-        $report['audit_reference'] = app(VerificationAuditStore::class)->store($actor, $stored, $report);
+            'checks' => ['seller_identity' => $this->check($sellerPassed, $company),
+                'seller_session' => $this->check($sellerPassed, $session),
+                'seller_directory' => $this->check($sellerPassed, $directory)]];
+    }
 
+    public function withBuyer(array $report, SandboxSellerEvidence $proof, SuperPdpConnection $connection): array
+    {
+        $assessment = $this->assessBuyer($proof, $connection);
+        $matched = $assessment['status'] === 'matched';
+        $report['status'] = $report['status'] === 'pending_buyer' && $matched ? 'passed' : 'refused';
+        $report['checks']['buyer_destination'] = $this->check($matched, $proof) + ['assessment' => $assessment];
         return $report;
+    }
+
+    private function check(bool $passed, SandboxSellerEvidence $proof): array
+    {
+        return ['status' => $passed ? 'passed' : 'refused', 'source' => $proof->source,
+            'verified' => $passed && $proof->source === 'live', 'response_sha256' => $proof->responseSha256,
+            'observed_at' => $proof->observedAt];
     }
 
     public function assessBuyer(SandboxSellerEvidence $proof, SuperPdpConnection $connection): array

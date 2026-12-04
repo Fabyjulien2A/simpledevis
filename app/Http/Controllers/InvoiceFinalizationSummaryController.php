@@ -16,6 +16,7 @@ class InvoiceFinalizationSummaryController extends Controller
     {
         $input = $request->validate([
             'emission_profile' => ['nullable', Rule::in(SandboxInvoiceProfile::profiles())],
+            'billing_mode' => ['sometimes', Rule::in([Invoice::BILLING_AUTOMATIC, Invoice::BILLING_PDF])],
             'invoice_id' => ['nullable', 'integer'], 'client_id' => ['nullable', 'integer'],
             'date' => ['nullable', 'date'], 'due_date' => ['nullable', 'date', 'after_or_equal:date'],
             'french_business_process_type' => ['nullable', 'string', 'max:10'],

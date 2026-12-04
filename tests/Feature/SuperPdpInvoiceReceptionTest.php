@@ -97,6 +97,132 @@ beforeEach(function () {
     $this->service = app(SuperPdpInvoiceService::class);
 });
 
+it('refreshes only new events on an owned purchase and resumes across pages', function () {
+    fakeReception([10 => receptionPage([11])], [11 => receptionInvoice()]);
+    expect($this->service->synchronize($this->connection))->toBe(1);
+    $invoice = SupplierInvoice::sole();
+    $invoice->payments()->create(['amount' => 10, 'paid_at' => '2026-11-06', 'method' => 'virement']);
+    $before = $invoice->getRawOriginal();
+    $route = route('supplier-invoices.events.sync', $invoice);
+    $this->actingAs($this->connection->company->user)->get(route('supplier-invoices.show', $invoice))
+        ->assertOk()->assertSee('Actualiser les statuts');
+    $event = fn (int $id, string $code) => [
+        'id' => $id, 'invoice_id' => 11, 'status_code' => $code, 'status_text' => 'Statut de test',
+        'created_at' => '2026-11-08T11:00:00Z',
+    ];
+    $pages = [
+        1011 => ['data' => [$event(1012, 'fr:212')], 'has_after' => true],
+        1012 => ['data' => [$event(1013, 'fr:205')], 'has_after' => false],
+        1013 => ['data' => [], 'has_after' => false],
+    ];
+    Http::swap(new Factory);
+    Http::preventStrayRequests();
+    Http::fake(function (Request $request) use ($pages) {
+        parse_str(parse_url($request->url(), PHP_URL_QUERY) ?? '', $query);
+        expect($request->method())->toBe('GET')
+            ->and(parse_url($request->url(), PHP_URL_PATH))->toBe('/v1.beta/invoice_events')
+            ->and($query['invoice_id'] ?? null)->toBe('11')
+            ->and($query['limit'] ?? null)->toBe('100');
+
+        return Http::response($pages[$query['starting_after_id']]);
+    });
+
+    $this->post($route)->assertRedirect(route('supplier-invoices.show', $invoice))
+        ->assertSessionHas('success', 'Événements SUPER PDP actualisés.');
+    $this->post($route)->assertSessionHas('success', 'Aucun nouvel événement SUPER PDP.');
+
+    expect($invoice->events()->pluck('status')->all())->toBe(['fr:202', 'fr:212', 'fr:205'])
+        ->and($invoice->fresh()->getRawOriginal())->toBe($before)
+        ->and($invoice->payments()->count())->toBe(1);
+    Http::assertSentCount(3);
+});
+
+it('refuses another accounts purchase and discards a page with a foreign event', function () {
+    fakeReception([10 => receptionPage([11])], [11 => receptionInvoice()]);
+    $this->service->synchronize($this->connection);
+    $invoice = SupplierInvoice::sole();
+    $route = route('supplier-invoices.events.sync', $invoice);
+    $events = array_map(fn (int $id, int $invoiceId) => [
+        'id' => $id, 'invoice_id' => $invoiceId, 'status_code' => 'fr:205',
+        'status_text' => 'Approbation', 'created_at' => '2026-11-08T11:00:00Z',
+    ], [1012, 1013], [11, 12]);
+    Http::swap(new Factory);
+    Http::preventStrayRequests();
+    Http::fake(['https://superpdp.test/v1.beta/invoice_events*' => Http::response(['data' => $events, 'has_after' => false])]);
+    $this->actingAs(receptionConnection()->company->user)->post($route)->assertForbidden();
+    Http::assertNothingSent();
+    $this->actingAs($this->connection->company->user)->post($route)
+        ->assertSessionHas('error', 'L’actualisation des statuts a été interrompue. Réessayez depuis la facture.');
+    expect($invoice->events()->pluck('superpdp_event_id')->all())->toBe([1011]);
+});
+
+it('shows the owned reception status and confirms manual synchronization from Purchases', function () {
+    $this->actingAs($this->connection->company->user);
+    $this->get(route('supplier-invoices.index'))->assertOk()
+        ->assertSee('01/11/2026 à 13:00')->assertSee('Synchroniser les factures reçues');
+    Http::assertNothingSent();
+
+    fakeReception([10 => receptionPage([])]);
+    $this->followingRedirects()->post(route('electronic-invoicing.sync'))
+        ->assertOk()->assertSee('Aucune nouvelle facture à synchroniser.');
+    Http::assertSentCount(1);
+
+    $other = User::factory()->create();
+    $other->company()->create(['company_name' => 'Autre entreprise']);
+    $this->actingAs($other)->get(route('supplier-invoices.index'))->assertOk()
+        ->assertSee('Gérer la connexion SUPER PDP')->assertDontSee('Synchroniser les factures reçues');
+    Http::assertSentCount(1);
+});
+
+it('shows the real OAuth scope and renewal requirement without reading SUPER PDP', function (string $state, string $label) {
+    config(['services.superpdp.environment' => 'production', 'services.superpdp.client_id' => 'production-fixture',
+        'services.superpdp.reception_schedule_enabled' => false]);
+    app()->instance(SuperPdpOAuthService::class, new SuperPdpOAuthService);
+    $this->connection->update([
+        'environment' => 'production', 'oauth_client_id' => $state === 'different client' ? 'old-fixture' : 'production-fixture',
+        'api_url' => config('services.superpdp.api_url'), 'status' => $state === 'failed renewal' ? 'error' : 'connected',
+        'access_token_expires_at' => $state === 'expiring' ? now()->addMinute() : now()->addHour(),
+    ]);
+
+    $response = $this->actingAs($this->connection->company->user)->get(route('electronic-invoicing.index'))
+        ->assertOk()->assertSee('Production')->assertSee($label)->assertDontSee('Bac à sable')->assertDontSee('Toutes les 15 minutes');
+    if ($state === 'expiring' || $state === 'valid') {
+        $response->assertSee('Synchroniser les factures')->assertDontSee('Renouveler la connexion');
+    } else {
+        $response->assertSee('Reconnecter SUPER PDP')->assertDontSee('Synchroniser les factures');
+    }
+    $response->assertDontSee($this->connection->access_token)->assertDontSee($this->connection->refresh_token);
+    Http::assertNothingSent();
+})->with([
+    ['valid', 'Connexion active'], ['expiring', 'Renouvellement à la prochaine synchronisation'],
+    ['failed renewal', 'Reconnexion requise'], ['different client', 'Reconnexion requise'],
+]);
+
+it('does not rewind the incoming cursor when another synchronization finished first', function () {
+    $this->connection->fresh()->update(['last_invoice_id' => 12]);
+    fakeReception([10 => receptionPage([])]);
+    expect($this->service->synchronize($this->connection))->toBe(0)
+        ->and($this->connection->fresh()->last_invoice_id)->toBe(12);
+});
+
+it('keeps concurrent receipt writes from importing against a changed connection or an already committed cursor', function (string $change) {
+    Http::fake(function (Request $request) use ($change) {
+        if (parse_url($request->url(), PHP_URL_PATH) === '/v1.beta/invoices') {
+            return Http::response(receptionPage([11]));
+        }
+        $this->connection->fresh()->update($change === 'disconnect' ? ['status' => 'disconnected'] : ['last_invoice_id' => 11]);
+
+        return Http::response(receptionInvoice());
+    });
+    if ($change === 'disconnect') {
+        expect(fn () => $this->service->synchronize($this->connection))->toThrow(RuntimeException::class, 'connexion SUPER PDP a changé');
+    } else {
+        expect($this->service->synchronize($this->connection))->toBe(0);
+    }
+    expect($this->connection->fresh()->last_invoice_id)->toBe($change === 'disconnect' ? 10 : 11);
+    $this->assertDatabaseCount('supplier_invoices', 0);
+})->with(['disconnect', 'completed']);
+
 it('always requests incoming invoices in ascending order and only sends positive cursors', function (?int $cursor) {
     fakeReception([$cursor !== null && $cursor > 0 ? $cursor : 0 => receptionPage([])]);
     $this->service->fetchInvoices($this->connection, $cursor);
@@ -268,6 +394,28 @@ it('rejects malformed detail responses without saving the invoice or final curso
     Http::assertSentCount(2);
 })->with([['invalid JSON'], [null], [[]]]);
 
+it('rejects a valid detail for a different id without moving the incoming cursor', function () {
+    fakeReception([10 => receptionPage([11])], [11 => receptionInvoice(12)]);
+    expect(fn () => $this->service->synchronize($this->connection))->toThrow(RuntimeException::class, 'facture demandée');
+    expect($this->connection->fresh()->last_invoice_id)->toBe(10);
+    $this->assertDatabaseCount('supplier_invoices', 0);
+});
+
+it('does not reassign another company’s event when the incoming details repeat its event id', function () {
+    $foreign = receptionConnection('other-test-token');
+    fakeReception([10 => receptionPage([11])], [11 => receptionInvoice()]);
+    expect($this->service->synchronize($foreign))->toBe(1);
+    $invoice = SupplierInvoice::sole();
+    $event = $invoice->events()->sole()->getRawOriginal();
+    $detail = receptionInvoice();
+    $detail['events'][0]['status_code'] = 'fr:213';
+    fakeReception([10 => receptionPage([11])], [11 => $detail]);
+    expect(fn () => $this->service->synchronize($this->connection))->toThrow(QueryException::class);
+    expect($invoice->events()->sole()->getRawOriginal())->toBe($event)
+        ->and($this->connection->fresh()->last_invoice_id)->toBe(10);
+    $this->assertDatabaseCount('supplier_invoices', 1);
+});
+
 it('preserves the per-invoice transaction when a child record cannot be stored', function () {
     $detail = receptionInvoice();
     $detail['en_invoice']['lines'][] = $detail['en_invoice']['lines'][0];
@@ -280,14 +428,37 @@ it('preserves the per-invoice transaction when a child record cannot be stored',
 });
 
 it('runs the scheduled command using the protected real service with simulated HTTP', function () {
+    config(['services.superpdp.reception_schedule_enabled' => true]);
     fakeReception([10 => receptionPage([11])], [11 => receptionInvoice()]);
     $this->artisan('superpdp:sync-invoices')
         ->expectsOutputToContain('1 facture(s), 0 échec(s).')->assertExitCode(0);
     expect(SupplierInvoice::sole()->direction)->toBe('in');
     $events = collect(app(Schedule::class)->events())->filter(fn ($event) => str_contains($event->command ?? '', 'superpdp:sync-invoices'));
     expect($events)->toHaveCount(1)->and($events->first()->expression)->toBe('*/15 * * * *')
-        ->and($events->first()->withoutOverlapping)->toBeTrue();
+        ->and($events->first()->command)->toContain('--scheduled')->and($events->first()->onOneServer)->toBeTrue()
+        ->and($events->first()->withoutOverlapping)->toBeTrue()
+        ->and($events->first()->filtersPass(app()))->toBeTrue();
+    config(['services.superpdp.reception_schedule_enabled' => false]);
+    expect($events->first()->filtersPass(app()))->toBeFalse();
     Http::assertSentCount(2);
+});
+
+it('resumes scheduled imports from the committed page budget and respects the scheduled switch', function () {
+    config(['services.superpdp.reception_schedule_enabled' => false, 'services.superpdp.reception_schedule_max_pages' => 1]);
+    Http::fake();
+    $this->artisan('superpdp:sync-invoices', ['--scheduled' => true])->assertExitCode(0);
+    Http::assertNothingSent();
+
+    config(['services.superpdp.reception_schedule_enabled' => true]);
+    fakeReception([10 => receptionPage([11], true)], [11 => receptionInvoice()]);
+    $this->artisan('superpdp:sync-invoices', ['--scheduled' => true])->assertExitCode(0);
+    expect($this->connection->fresh()->last_invoice_id)->toBe(11);
+    Http::assertSentCount(2);
+
+    fakeReception([11 => receptionPage([12])], [12 => receptionInvoice(12)]);
+    $this->artisan('superpdp:sync-invoices', ['--scheduled' => true])->assertExitCode(0);
+    expect($this->connection->fresh()->last_invoice_id)->toBe(12);
+    $this->assertDatabaseCount('supplier_invoices', 2);
 });
 
 it('reports a command failure but continues synchronizing the other connected company', function () {

@@ -12,10 +12,11 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Saloon\Config;
 use Symfony\Component\HttpKernel\Exception\HttpException;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\ReadOnlyDraftPreviewDatabase;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::swap(new class extends Factory
@@ -26,7 +27,6 @@ beforeEach(function () {
         }
     });
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => throw new LogicException('SDK sender forbidden'));
     Storage::shouldReceive('disk')->never();
     $this->withoutVite();

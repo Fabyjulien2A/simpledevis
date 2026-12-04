@@ -19,11 +19,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Saloon\Config;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\ReadOnlyDraftPreviewDatabase;
 use Tests\Support\SuperPdpPayloadFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::swap(new class extends Factory
@@ -34,7 +35,6 @@ beforeEach(function () {
         }
     });
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => throw new LogicException('SDK sender forbidden'));
     Storage::shouldReceive('disk')->never();
     $this->app->bind(InvoiceCiiPreparation::class, static fn () => throw new LogicException('Producer forbidden on GET'));
@@ -121,8 +121,6 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     Model::setConnectionResolver($this->originalResolver);
     Carbon::setTestNow();
     Http::assertNothingSent();

@@ -1,14 +1,14 @@
 <x-app-layout>
     <x-slot name="header">
-        <h2 class="text-2xl font-bold text-gray-800">Abonnement activé</h2>
+        <h2 class="text-2xl font-bold text-gray-800">{{ $subscribed ? 'Abonnement actif' : 'Activation en cours' }}</h2>
     </x-slot>
 
     <div class="max-w-3xl mx-auto py-12 px-6">
-        <div class="rounded-2xl border border-green-200 bg-green-50 p-6">
-            <h3 class="text-lg font-semibold text-green-800">Paiement confirmé</h3>
-            <p class="mt-2 text-green-700">
-                Ton abonnement a bien été créé.
+        <div class="rounded-2xl border bg-white p-6">
+            <p class="text-gray-700">
+                {{ $subscribed ? 'Votre compte a accès au plan Pro.' : 'L’accès au plan Pro sera ouvert dès que Stripe aura confirmé votre abonnement.' }}
             </p>
+            <a class="mt-4 inline-block font-semibold text-indigo-700 underline" href="{{ route('billing.index') }}">Consulter mon abonnement</a>
         </div>
     </div>
 </x-app-layout>

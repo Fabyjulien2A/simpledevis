@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Client;
+use App\Models\User;
 use App\Services\SuperPdp\DeclaredBillingAddress;
 use App\Models\Invoice;
 use Illuminate\Http\RedirectResponse;
@@ -73,17 +74,6 @@ class ClientController extends Controller
 
         $user = auth()->user();
 
-        // Limite plan gratuit
-        if (! $user->isSubscribed()) {
-            $clientsCount = $user->clients()->count();
-
-            if ($clientsCount >= 5) {
-                return redirect()
-                    ->back()
-                    ->with('error', 'Tu as atteint la limite de 5 clients. Passe à une offre supérieure.');
-            }
-        }
-
         // Validation des données du formulaire
         $validated = $request->validate([
             'company_name' => ['nullable', 'string', 'max:255'],
@@ -103,13 +93,21 @@ class ClientController extends Controller
             'vat_number' => ['nullable', 'string'],
         ]);
 
-        // On associe automatiquement le client à l'utilisateur connecté
-        $validated['user_id'] = auth()->id();
-
         if (array_key_exists('billing_electronic_address', $validated)) {
             $validated['billing_electronic_address'] = DeclaredBillingAddress::validate($validated['billing_electronic_address'], $validated['siret'] ?? null);
         }
-        Client::create($validated);
+        $created = DB::transaction(function () use ($user, $validated) {
+            $locked = User::query()->lockForUpdate()->findOrFail($user->id);
+            if ($locked->remainingFreeClients() === 0) {
+                return false;
+            }
+            $locked->clients()->create($validated);
+
+            return true;
+        });
+        if (! $created) {
+            return back()->withInput()->with('error', 'Tu as atteint la limite de 5 clients. Passe à une offre supérieure.');
+        }
 
         return redirect()
             ->route('clients.index')

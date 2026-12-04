@@ -38,17 +38,17 @@ use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 use Tests\Support\EmissionTestTransport;
 use Tests\Support\IsolatedEmissionDatabase;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\Support\SuperPdpPayloadFixture;
 use Tests\TestCase;
 
-uses(TestCase::class, IsolatedEmissionDatabase::class);
+uses(TestCase::class, IsolatedEmissionDatabase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     $this->setUpIsolatedEmissionDatabase();
     expect(config('database.default'))->toBe('sqlite')->and(config('database.connections.sqlite.database'))->toBe(':memory:');
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(fn () => throw new LogicException('SDK forbidden'));
     $this->transport = new EmissionTestTransport;
     $this->app->instance(EmissionTransport::class, $this->transport);
@@ -168,8 +168,6 @@ beforeEach(function () {
 
 afterEach(function () {
     Http::assertNothingSent();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     Carbon::setTestNow();
     expect($this->invoice->fresh()->getRawOriginal())->toBe($this->invoiceBefore);
 });
@@ -306,6 +304,7 @@ describe('sandbox factory HTTP', function () {
         // Preserve the already migrated SQLite :memory: PDO, then exercise the
         // actual sandbox manager using a test-only connector. No MySQL socket.
         $this->memoryPdo = DB::connection()->getPdo();
+        $this->memoryPdo->sqliteCreateFunction('DATABASE', static fn () => SandboxDatabaseIsolation::DATABASE);
         $this->app->instance('env', 'sandbox');
         config(['app.env' => 'sandbox', 'superpdp_emission.http_simulation_enabled' => false,
             'superpdp_emission.http_sandbox_enabled' => true,

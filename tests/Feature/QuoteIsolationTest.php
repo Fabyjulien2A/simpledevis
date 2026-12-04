@@ -70,6 +70,65 @@ it('only lists the current owners quotes and clients for either account', functi
         ->assertDontSee($other['client']->email)->assertDontSee($other['client']->full_name);
 })->with(['Alpha', 'Beta']);
 
+it('guides a new account to its first client and defaults a franchise quote to zero VAT', function () {
+    $owner = User::factory()->create();
+    $this->actingAs($owner)->get(route('quotes.create'))->assertOk()
+        ->assertSee('Ajoutez un client avant de créer votre premier devis.')
+        ->assertSee(route('clients.create'))->assertDontSee('name="client_id"', false);
+
+    $owner->company()->create(['company_name' => 'Atelier fictif', 'vat_regime' => 'franchise']);
+    $owner->clients()->create(['company_name' => 'Client fictif']);
+    $this->get(route('quotes.create'))->assertOk()
+        ->assertViewHas('defaultVatRate', '0')
+        ->assertSee('value="0" selected', false);
+});
+
+it('keeps entered quote lines visible when one line is incomplete', function () {
+    $owner = $this->accounts['Alpha']['user'];
+    $create = route('quotes.create');
+    $payload = $this->payload;
+    $payload['items'][] = ['description' => 'Ligne à compléter', 'quantity' => 1, 'price' => null];
+    $this->actingAs($owner)->from($create)->post(route('quotes.store'), $payload)
+        ->assertRedirect($create)->assertSessionHasErrors('items.1.price');
+
+    $this->get($create)->assertOk()->assertSee('role="alert"', false)
+        ->assertSee('Renseignez le prix unitaire à la ligne 2.')
+        ->assertSee('Ligne à compléter');
+    expect($owner->quotes()->count())->toBe(1);
+});
+
+it('continues the yearly quote sequence beyond four digits across accounts', function () {
+    $alpha = $this->accounts['Alpha'];
+    $beta = $this->accounts['Beta'];
+    $prefix = 'DEV-'.now()->year.'-';
+    $alpha['quote']->update(['quote_number' => $prefix.'9999']);
+
+    $this->actingAs($beta['user'])->post(route('quotes.duplicate', $beta['quote']))->assertRedirect();
+    $this->assertDatabaseHas('quotes', ['user_id' => $beta['user']->id, 'quote_number' => $prefix.'10000']);
+    $this->actingAs($alpha['user'])->post(route('quotes.store'), $this->payload)
+        ->assertRedirect(route('quotes.index'));
+    $this->assertDatabaseHas('quotes', ['user_id' => $alpha['user']->id, 'quote_number' => $prefix.'10001']);
+});
+
+it('replays quote creation when the global number has already been taken', function () {
+    $alpha = $this->accounts['Alpha'];
+    $beta = $this->accounts['Beta'];
+    $attempts = 0;
+    Event::listen('eloquent.creating: '.Quote::class, function (Quote $quote) use ($beta, &$attempts) {
+        if (++$attempts === 1) {
+            $quote->quote_number = $beta['quote']->quote_number;
+        }
+    });
+
+    $this->actingAs($alpha['user'])->post(route('quotes.store'), $this->payload)
+        ->assertRedirect(route('quotes.index'));
+
+    expect($attempts)->toBe(2);
+    $quote = Quote::latest('id')->firstOrFail();
+    expect($quote->quote_number)->toBe('DEV-'.now()->year.'-0001')
+        ->and($quote->items()->count())->toBe(1);
+});
+
 it('creates a quote for an owned client and ignores a posted owner', function (string $name) {
     ['user' => $user, 'client' => $client] = $this->accounts[$name];
     $other = $this->accounts[$name === 'Alpha' ? 'Beta' : 'Alpha'];
@@ -166,6 +225,10 @@ it('preserves all normal existing quote operations for either owner', function (
             ->toBe($quote->only(['subtotal_ht', 'total_tva', 'total_ttc', 'notes']))
             ->and($invoice->items()->sole()->description)->toBe('Prestation '.$name)
             ->and($quote->fresh()->status)->toBe('accepte');
+        $this->get(route('invoices.show', $invoice))->assertOk()
+            ->assertSee('Choisir le type d’opération')
+            ->assertSee(route('invoices.edit', $invoice).'#french_business_process_type')
+            ->assertDontSee(route('invoices.finalize', $invoice));
         $this->post(route('quotes.convertToInvoice', $quote))->assertSessionHas('error');
         $this->assertDatabaseCount('invoices', 1);
     }

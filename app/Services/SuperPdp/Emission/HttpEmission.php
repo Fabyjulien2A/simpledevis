@@ -69,15 +69,26 @@ final class HttpEmission
     {
         $this->assertAvailable();
         $this->assertIsolatedInvoice($invoice);
-        $binding = $this->prerequisites->binding($actor, $invoice, $reference);
-        $approval = $this->authorization->approval();
+        $session = HttpEmissionConfirmation::sessionFingerprint();
+        abort_unless($session !== null && $actor->id === auth()->id(), 403);
+        $authorization = $this->authorization->forHttp($actor, $invoice);
+        $binding = $this->prerequisites->withAuthorization($authorization)->binding($actor, $invoice, $reference);
+        $approval = $authorization->approval();
         $attempt = $this->engine($actor, $invoice, $reference)->reserve($actor, $invoice, $reference);
 
-        return $invoice->getConnection()->transaction(function () use ($invoice, $actor, $attempt, $binding, $approval) {
+        return $invoice->getConnection()->transaction(function () use ($invoice, $actor, $attempt, $binding, $approval, $authorization, $session) {
+            $ownerApprovalId = OwnerSandboxEmission::selected($invoice) ? $approval['id'] : null;
+            if ($ownerApprovalId !== null) {
+                User::on($invoice->getConnectionName())->whereKey($actor->id)->lockForUpdate()->firstOrFail();
+                $invoice->newQuery()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+                abort_unless($authorization->approval() === $approval, 422);
+            }
             $attempt = $attempt->newQuery()->whereKey($attempt->id)->lockForUpdate()->firstOrFail();
-            // One authorization per UUID. Repeated reservation cannot extend its lifetime.
+            // A new session or owner approval can replace the grant until a transport claim exists.
             $existing = HttpEmissionConfirmation::grant($attempt);
-            if ($existing !== null || $attempt->status !== 'pending' || $attempt->transport_started_at !== null) {
+            if ((HttpEmissionConfirmation::matchesSession($existing, $session)
+                    && ($ownerApprovalId === null || ($existing['owner_approval_id'] ?? null) === $ownerApprovalId))
+                || $attempt->status !== 'pending' || $attempt->transport_started_at !== null || $attempt->claim_token !== null) {
                 return ['attempt' => $attempt, 'token' => null, 'expires_at' => $existing['expires_at'] ?? null];
             }
             $token = Str::random(64);
@@ -86,8 +97,8 @@ final class HttpEmission
                 'status' => 'pending', 'reason' => 'http_authorized', 'at' => now()->toIso8601String(),
                 'attempt_reference' => $attempt->reference, 'user_id' => $actor->id, 'invoice_id' => $invoice->id,
                 'cii_sha256' => $attempt->cii_sha256, 'binding' => $binding,
-                'token_sha256' => hash('sha256', $token), 'expires_at' => $expires,
-            ]];
+                'session_sha256' => $session, 'token_sha256' => hash('sha256', $token), 'expires_at' => $expires,
+            ] + ($ownerApprovalId === null ? [] : ['owner_approval_id' => $ownerApprovalId])];
             $attempt->save();
 
             return ['attempt' => $attempt, 'token' => $token, 'expires_at' => $expires];
@@ -99,12 +110,20 @@ final class HttpEmission
         $this->assertAvailable();
         $this->assertIsolatedInvoice($invoice);
         abort_unless($actor->exists && $invoice->user_id === $actor->id, 403);
+        if (OwnerSandboxEmission::selected($invoice)) {
+            app(OwnerSandboxEmission::class)->assertScope($actor, $invoice);
+        }
         // Scope the browser UUID through the owned invoice; never accept a registry ID.
         $record = ElectronicInvoice::on($invoice->getConnectionName())->where('invoice_id', $invoice->id)->sole();
         $attempt = $record->attempts()->where('reference', $uuid)->firstOrFail();
-        $grant = HttpEmissionConfirmation::grant($attempt);
-        abort_unless($grant !== null && $token !== '' && hash_equals($grant['token_sha256'], hash('sha256', $token)), 403);
-        $confirmation = new HttpEmissionConfirmation($actor, $uuid, $token, $this->prerequisites, $this->authorization);
+        $authorization = $this->authorization->forHttp($actor, $invoice);
+        $confirmation = new HttpEmissionConfirmation($actor, $uuid, $token, $this->prerequisites->withAuthorization($authorization), $authorization);
+        $confirmation->assertCurrentGrant($attempt);
+        if (OwnerSandboxEmission::selected($invoice) && $attempt->status === 'pending' && $attempt->transport_started_at === null) {
+            $grant = HttpEmissionConfirmation::grant($attempt);
+            $approval = app(OwnerSandboxEmission::class)->approval($actor, $invoice);
+            abort_unless(($grant['owner_approval_id'] ?? null) !== null && ($approval['id'] ?? null) === $grant['owner_approval_id'], 403);
+        }
         $engine = $this->engine($actor, $invoice, $record->document_reference, $confirmation);
         $engine->recoverInterrupted($actor, $record, $attempt->id);
 
@@ -114,7 +133,7 @@ final class HttpEmission
                 $current->history = [...$current->history, ['status' => 'pending', 'reason' => 'http_confirmed',
                     'attempt_reference' => $uuid, 'at' => now()->toIso8601String()]];
                 $current->save();
-            });
+            }, $confirmation);
     }
 
     /** Local recovery only; no dispatch, reconciliation or network lookup. */
@@ -123,6 +142,9 @@ final class HttpEmission
         $this->assertAvailable();
         $this->assertIsolatedInvoice($invoice);
         abort_unless($actor->exists && $invoice->user_id === $actor->id, 403);
+        if (OwnerSandboxEmission::selected($invoice)) {
+            app(OwnerSandboxEmission::class)->assertScope($actor, $invoice);
+        }
         $record = ElectronicInvoice::on($invoice->getConnectionName())->where('invoice_id', $invoice->id)->sole();
         $attempt = $record->attempts()->orderByDesc('number')->firstOrFail();
 

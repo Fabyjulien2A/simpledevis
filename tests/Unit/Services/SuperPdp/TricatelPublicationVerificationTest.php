@@ -24,13 +24,13 @@ use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\PendingRequest;
 use Saloon\Http\Senders\GuzzleSender;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(fn () => new class extends GuzzleSender
     {
         protected function defaultHandlerStack(): HandlerStack
@@ -90,9 +90,6 @@ beforeEach(function () {
 afterEach(function () {
     Model::setConnectionResolver($this->previousResolver);
     Carbon::setTestNow();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
-    Config::preventStrayRequests();
     MockClient::destroyGlobal();
     Http::assertNothingSent();
 });

@@ -16,17 +16,49 @@ final readonly class HttpEmissionConfirmation
         private SandboxEmissionPrerequisites $prerequisites,
         private SandboxEmissionAuthorization $authorization) {}
 
-    public function check(ElectronicInvoice $record, ElectronicInvoiceAttempt $attempt, Invoice $invoice, bool $confirmed = false): void
+    public static function sessionFingerprint(): ?string
+    {
+        if (! request()->hasSession()) {
+            return null;
+        }
+
+        $token = request()->session()->token();
+        if (! is_string($token) || $token === '') {
+            return null;
+        }
+
+        // Laravel regenerates this server-side session value on login, logout and session expiry.
+        return hash('sha256', 'emission-confirmation:'.$token);
+    }
+
+    public static function matchesSession(?array $grant, ?string $fingerprint): bool
+    {
+        return $fingerprint !== null && is_string($grant['session_sha256'] ?? null)
+            && hash_equals($grant['session_sha256'], $fingerprint);
+    }
+
+    public function assertCurrentGrant(ElectronicInvoiceAttempt $attempt): void
     {
         $grant = self::grant($attempt);
-        $approvedUuid = $this->authorization->approval()['attempt_reference'] ?? null;
-        if ($grant === null || ! $this->actor->exists || $invoice->user_id !== $this->actor->id
+        abort_unless(self::matchesSession($grant, self::sessionFingerprint())
+            && $this->actor->id === auth()->id()
+            && is_string($grant['token_sha256'] ?? null) && $this->token !== ''
+            && hash_equals($grant['token_sha256'], hash('sha256', $this->token)), 403);
+    }
+
+    public function check(ElectronicInvoice $record, ElectronicInvoiceAttempt $attempt, Invoice $invoice, bool $confirmed = false): void
+    {
+        $this->assertCurrentGrant($attempt);
+        $grant = self::grant($attempt);
+        $approval = $this->authorization->approval();
+        $approvedUuid = $approval['attempt_reference'] ?? null;
+        if (! $this->actor->exists || $invoice->user_id !== $this->actor->id
             || $record->invoice_id !== $invoice->id || $attempt->electronic_invoice_id !== $record->id
             || $grant['expires_at'] <= now()->timestamp || $grant['attempt_reference'] !== $this->uuid
             || $attempt->reference !== $this->uuid || ($approvedUuid !== null && $approvedUuid !== $this->uuid)
+            || (OwnerSandboxEmission::selected($invoice) && ($grant['owner_approval_id'] ?? null) !== ($approval['id'] ?? null))
             || $grant['user_id'] !== $this->actor->id || $grant['invoice_id'] !== $invoice->id
             || $grant['cii_sha256'] !== $attempt->cii_sha256 || $record->cii_sha256 !== $attempt->cii_sha256
-            || ! hash_equals($grant['token_sha256'], hash('sha256', $this->token))
             || ! hash_equals($grant['binding'], $this->prerequisites->binding($this->actor, $invoice, $record->document_reference))
             || ($confirmed && ! collect($attempt->history)->contains(fn ($entry) => ($entry['reason'] ?? null) === 'http_confirmed'
                 && ($entry['attempt_reference'] ?? null) === $this->uuid))) {
@@ -48,7 +80,7 @@ final readonly class HttpEmissionConfirmation
 
     public static function grant(ElectronicInvoiceAttempt $attempt): ?array
     {
-        foreach ($attempt->history ?? [] as $entry) {
+        foreach (array_reverse($attempt->history ?? []) as $entry) {
             if (($entry['reason'] ?? null) === 'http_authorized') {
                 return $entry;
             }

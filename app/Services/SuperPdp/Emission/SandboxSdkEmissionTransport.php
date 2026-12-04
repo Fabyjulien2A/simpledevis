@@ -10,6 +10,7 @@ use App\Models\User;
 use Bluerock\SuperPdp\Requests\InvoiceEvents\ListInvoiceEventsRequest;
 use Bluerock\SuperPdp\Requests\Invoices\CreateInvoiceRequest;
 use Bluerock\SuperPdp\Requests\Invoices\GetInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Invoices\ListInvoicesRequest;
 use Bluerock\SuperPdp\SuperPdpConnector;
 use RuntimeException;
 use Saloon\Http\PendingRequest;
@@ -17,7 +18,7 @@ use Saloon\Http\Response;
 use Throwable;
 
 /** Real SDK adapter, scoped to one sandbox document. No refresh, retry or redirect. */
-final class SandboxSdkEmissionTransport implements EmissionTransport
+final class SandboxSdkEmissionTransport implements EmissionTransport, OutgoingInvoiceInventory
 {
     public function __construct(
         private readonly int $userId,
@@ -87,6 +88,37 @@ final class SandboxSdkEmissionTransport implements EmissionTransport
         $this->successfulRead($response);
 
         return EmissionJson::object($response->body());
+    }
+
+    public function outgoingPage(?int $before, int $limit): array
+    {
+        $check = function () use ($before, $limit): void {
+            $record = $this->record();
+            if ($this->http || $limit < 1 || $limit > 100 || ($before !== null && $before <= 0)
+                || $record->status !== 'unknown' || $record->provider_invoice_id !== null) {
+                throw new RuntimeException('Sandbox inventory read is outside reconciliation scope.');
+            }
+            $this->assertUncertainAttempt($record);
+        };
+        $check();
+        $connector = $this->connector($this->assertReady(), $check);
+        $response = $this->request(fn () => $connector->invoice()->index(
+            direction: 'out', order: 'desc', endingBeforeId: $before, limit: $limit,
+        ));
+        $this->successfulRead($response);
+
+        return EmissionJson::object($response->body());
+    }
+
+    public function reconciliationCredential(string $reference): array
+    {
+        if ($this->http) {
+            throw new RuntimeException('Remote reads are not part of the HTTP deposit authorization.');
+        }
+        $this->authorization->attempt($reference);
+        $connection = $this->assertReady();
+
+        return [$connection->id, $connection->credentialGeneration()];
     }
 
     public function original(int $invoiceId): string
@@ -183,22 +215,36 @@ final class SandboxSdkEmissionTransport implements EmissionTransport
             || ($acceptedOnly && $record->provider_invoice_id !== $remoteId)) {
             throw new RuntimeException('Sandbox remote document not in the authorized registry.');
         }
+        if ($record->status === 'unknown') {
+            $this->assertUncertainAttempt($record);
+        }
+    }
+
+    private function assertUncertainAttempt(ElectronicInvoice $record): void
+    {
+        $attempt = $record->attempts()->orderByDesc('number')->firstOrFail();
+        if ($attempt->status !== 'unknown' || $attempt->transport_started_at === null || $attempt->cii_sha256 !== $record->cii_sha256) {
+            throw new RuntimeException('Sandbox reconciliation requires a matching uncertain attempt.');
+        }
+        $this->authorization->attempt($attempt->reference);
     }
 
     private function connector(SuperPdpConnection $connection, callable $beforeRequest): SuperPdpConnector
     {
-        $fingerprint = hash('sha256', $connection->access_token);
+        $generation = $connection->credentialGeneration();
         // The SDK endpoints already include /v1.beta: pass the origin, never append it twice.
         $connector = SuperPdpConnector::withToken($connection->access_token, SandboxEmissionAuthorization::ORIGIN);
         $connector->tries = 1;
         $connector->config()->merge(['verify' => true, 'allow_redirects' => false, 'timeout' => 30, 'connect_timeout' => 5]);
-        $connector->middleware()->onRequest(function (PendingRequest $request) use ($fingerprint, $beforeRequest) {
+        $connector->middleware()->onRequest(function (PendingRequest $request) use ($connection, $generation, $beforeRequest) {
             $current = $this->assertReady();
-            if (! hash_equals($fingerprint, hash('sha256', $current->access_token))) {
+            if ($current->id !== $connection->id || ! hash_equals($generation, $current->credentialGeneration())) {
                 throw new RuntimeException('OAuth credentials changed before sandbox request.');
             }
             $beforeRequest();
-            if (! in_array($request->getRequest()::class, [CreateInvoiceRequest::class, GetInvoiceRequest::class, ListInvoiceEventsRequest::class], true)
+            if (! in_array($request->getRequest()::class, [
+                CreateInvoiceRequest::class, GetInvoiceRequest::class, ListInvoiceEventsRequest::class, ListInvoicesRequest::class,
+            ], true)
                 || ! str_starts_with($request->getUrl(), SandboxEmissionAuthorization::API_URL.'/')) {
                 throw new RuntimeException('Sandbox SDK operation forbidden.');
             }

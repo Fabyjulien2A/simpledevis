@@ -3,7 +3,9 @@
 namespace App\Services\SuperPdp\Emission;
 
 use App\Models\Company;
+use App\Models\Invoice;
 use App\Models\SuperPdpConnection;
+use App\Models\User;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -14,11 +16,20 @@ final class SandboxEmissionAuthorization
 
     public const ORIGIN = 'https://api.superpdp.tech';
 
+    public function __construct(private readonly ?User $owner = null, private readonly ?Invoice $invoice = null) {}
+
+    public function forHttp(User $actor, Invoice $invoice): self
+    {
+        return OwnerSandboxEmission::selected($invoice) ? new self($actor, $invoice) : $this;
+    }
+
     public function approval(): array
     {
-        $approval = config('superpdp_emission.authorization');
-        $client = config('superpdp_emission.sandbox_client_id');
-        if (config('superpdp_emission.sandbox_enabled') !== true
+        $ownerMode = $this->owner !== null;
+        $approval = $ownerMode ? app(OwnerSandboxEmission::class)->approval($this->owner, $this->invoice)
+            : config('superpdp_emission.authorization');
+        $client = $ownerMode ? config('services.superpdp.client_id') : config('superpdp_emission.sandbox_client_id');
+        if ((! $ownerMode && config('superpdp_emission.sandbox_enabled') !== true)
             || ! in_array(app()->environment(), ['local', 'staging', 'sandbox', 'testing'], true)
             || config('services.superpdp.environment') !== 'sandbox'
             || config('services.superpdp.api_url') !== self::API_URL
@@ -46,9 +57,18 @@ final class SandboxEmissionAuthorization
             || ($approval['document_reference'] ?? null) !== $reference) {
             throw new RuntimeException('Sandbox authorization scope mismatch.');
         }
-        $company = Company::where('user_id', $userId)->firstOrFail();
-        $connection = $company->superPdpConnection()->firstOrFail();
-        if ((array_key_exists('company_id', $approval) && $approval['company_id'] !== $company->id)
+        if ($this->owner !== null) {
+            $connection = app(OwnerSandboxEmission::class)->connection($this->owner, $this->invoice);
+            if (($approval['company_id'] ?? null) !== $connection->company_id
+                || ($approval['connection_id'] ?? null) !== $connection->id
+                || ($approval['credential_sha256'] ?? null) !== hash('sha256', $connection->access_token)) {
+                throw new RuntimeException('Sandbox company or OAuth connection scope mismatch.');
+            }
+        } else {
+            $company = Company::where('user_id', $userId)->firstOrFail();
+            $connection = $company->superPdpConnection()->firstOrFail();
+        }
+        if ((array_key_exists('company_id', $approval) && $approval['company_id'] !== $connection->company_id)
             || (array_key_exists('connection_id', $approval) && $approval['connection_id'] !== $connection->id)) {
             throw new RuntimeException('Sandbox company or OAuth connection scope mismatch.');
         }

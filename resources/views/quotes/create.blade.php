@@ -9,6 +9,16 @@
     </x-slot>
 
     <div class="max-w-7xl mx-auto px-4 py-8 sm:px-6 lg:px-8">
+        @if(session('error'))
+            <p role="alert" class="mb-4 rounded-xl bg-amber-50 p-4 text-amber-900">{{ session('error') }}</p>
+        @endif
+
+        @if($clients->isEmpty())
+            <div class="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+                <p class="text-sm text-gray-700">Ajoutez un client avant de créer votre premier devis.</p>
+                <a href="{{ route('clients.create') }}" class="mt-4 inline-block text-sm font-semibold text-blue-700 underline">Ajouter un client</a>
+            </div>
+        @else
         <form method="POST" action="{{ route('quotes.store') }}" class="space-y-8">
             @csrf
 
@@ -53,9 +63,9 @@
                             class="w-full rounded-xl border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500"
                             required
                         >
-                            <option value="0" {{ old('tva_rate') == '0' ? 'selected' : '' }}>0 %</option>
-                            <option value="10" {{ old('tva_rate') == '10' ? 'selected' : '' }}>10 %</option>
-                            <option value="20" {{ old('tva_rate', '20') == '20' ? 'selected' : '' }}>20 %</option>
+                            @foreach(['0', '10', '20'] as $rate)
+                                <option value="{{ $rate }}" @selected((string) old('tva_rate', $defaultVatRate) === $rate)>{{ $rate }} %</option>
+                            @endforeach
                         </select>
 
                         @error('tva_rate')
@@ -159,11 +169,13 @@
                     </table>
                 </div>
 
-                @error('items')
-                    <div class="px-6 pb-6">
-                        <p class="text-sm text-red-600">{{ $message }}</p>
-                    </div>
-                @enderror
+                @if($errors->has('items') || $errors->has('items.*'))
+                    <ul role="alert" class="space-y-1 px-6 py-4 text-sm text-red-600">
+                        @foreach(array_merge($errors->get('items'), ...array_values($errors->get('items.*'))) as $message)
+                            <li>{{ $message }}</li>
+                        @endforeach
+                    </ul>
+                @endif
             </div>
 
             <div class="flex justify-end mt-10">
@@ -204,10 +216,13 @@
                 </button>
             </div>
         </form>
+        @endif
     </div>
 
     <script>
-        let rowIndex = document.querySelectorAll('.quote-row').length;
+        const rowIndexes = [...document.querySelectorAll('.quote-row .quantity-input')]
+            .map(input => Number(input.name.match(/^items\[(\d+)\]/)?.[1] ?? -1));
+        let rowIndex = Math.max(-1, ...rowIndexes) + 1;
 
         function updateQuoteTotals() {
             const rows = document.querySelectorAll('.quote-row');
@@ -316,9 +331,12 @@
         }
 
         document.addEventListener('DOMContentLoaded', () => {
+            const addRow = document.getElementById('add-row');
+            if (!addRow) return;
+
             document.querySelectorAll('.quote-row').forEach(bindRowEvents);
 
-            document.getElementById('add-row').addEventListener('click', createRow);
+            addRow.addEventListener('click', createRow);
             document.getElementById('tva_rate').addEventListener('change', updateQuoteTotals);
 
             updateQuoteTotals();

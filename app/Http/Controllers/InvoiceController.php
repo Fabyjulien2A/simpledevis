@@ -7,7 +7,9 @@ use App\Models\Client;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
 use App\Models\Payment;
+use App\Models\User;
 use App\Services\InvoiceLinePreparationService;
+use App\Services\SuperPdp\Emission\SandboxOutgoingStatusSync;
 use App\Services\SuperPdp\InvoiceEmissionContext;
 use App\Services\SuperPdp\InvoiceEmissionPreparation;
 use App\Services\SuperPdp\InvoiceFinalizationSummary;
@@ -98,7 +100,7 @@ class InvoiceController extends Controller
         $emissionDiagnostic = $sandboxDraft ? null : $diagnostic->diagnose($invoice);
 
         $finalizationSummary = null;
-        if ($invoice->isDraft() && ($invoice->emission_profile === InvoiceEmissionContext::PROFILE || $sandboxDraft)) {
+        if ($invoice->isDraft() && ($invoice->billing_mode !== null || $invoice->emission_profile === InvoiceEmissionContext::PROFILE || $sandboxDraft)) {
             $finalizationSummary = app(\App\Services\SuperPdp\InvoiceFinalizationSummary::class)->build(
                 $invoice->user->company, $invoice->client, [
                     'emission_profile' => $invoice->emission_profile,
@@ -115,7 +117,9 @@ class InvoiceController extends Controller
         $emissionReadiness = $invoice->isIssued()
             ? app(\App\Services\SuperPdp\Emission\InvoiceEmissionReadiness::class)->inspect(auth()->user(), $invoice) : null;
 
-        return view('invoices.show', compact('invoice', 'emissionDiagnostic', 'finalizationSummary', 'sandboxDraftPreviewAvailable', 'emissionReadiness'));
+        $outgoingStatus = app(SandboxOutgoingStatusSync::class)->forDisplay(auth()->user(), $invoice);
+
+        return view('invoices.show', compact('invoice', 'emissionDiagnostic', 'finalizationSummary', 'sandboxDraftPreviewAvailable', 'emissionReadiness', 'outgoingStatus'));
     }
 
     public function handleAction(Request $request, Invoice $invoice): RedirectResponse
@@ -230,6 +234,8 @@ class InvoiceController extends Controller
             abort_if($invoice->isDraft() && $invoice->calculation_version === 'decimal-v1', 409,
                 'Un brouillon decimal-v1 ne peut pas être marqué comme impayé.');
 
+            abort_if($invoice->payments()->whereHas('reportingAllocations')->exists(), 409,
+                'Cette facture contient des encaissements ventilés dont l’historique doit être conservé.');
             $invoice->payments()->delete();
             $invoice->update(['status' => 'non_payee', 'amount_paid' => 0]);
         });
@@ -317,40 +323,53 @@ class InvoiceController extends Controller
             abort(403);
         }
 
-        $invoice->load('items');
+        $newInvoice = DB::transaction(function () use ($invoice) {
+            $user = User::query()->lockForUpdate()->findOrFail($invoice->user_id);
+            if ($user->remainingFreeInvoices() === 0) {
+                return null;
+            }
 
-        $newInvoice = Invoice::create([
-            'user_id' => auth()->id(),
-            'client_id' => $invoice->client_id,
-            'quote_id' => null,
-            'invoice_number' => null,
-            'document_status' => 'draft',
-            'date' => now()->toDateString(),
-            'due_date' => now()->addDays(30)->toDateString(),
-            'status' => 'non_payee',
-            'subtotal_ht' => $invoice->subtotal_ht,
-            'total_tva' => $invoice->total_tva,
-            'total_ttc' => $invoice->total_ttc,
-            'amount_paid' => 0,
-            'notes' => $invoice->notes,
-            'is_electronic' => false,
-            'electronic_format' => null,
-            'pdp_id' => null,
-            'pdp_reference' => null,
-            'pdp_status' => null,
-            'xml_generated_at' => null,
-            'sent_to_pdp_at' => null,
-        ]);
-
-        foreach ($invoice->items as $item) {
-            InvoiceItem::create([
-                'invoice_id' => $newInvoice->id,
-                'description' => $item->description,
-                'quantity' => $item->quantity,
-                'unit_price_ht' => $item->unit_price_ht,
-                'tva_rate' => $item->tva_rate,
-                'line_total_ht' => $item->line_total_ht,
+            $invoice->load('items');
+            $newInvoice = Invoice::create([
+                'user_id' => $user->id,
+                'client_id' => $invoice->client_id,
+                'quote_id' => null,
+                'invoice_number' => null,
+                'document_status' => 'draft',
+                'date' => now()->toDateString(),
+                'due_date' => now()->addDays(30)->toDateString(),
+                'status' => 'non_payee',
+                'subtotal_ht' => $invoice->subtotal_ht,
+                'total_tva' => $invoice->total_tva,
+                'total_ttc' => $invoice->total_ttc,
+                'amount_paid' => 0,
+                'notes' => $invoice->notes,
+                'is_electronic' => false,
+                'electronic_format' => null,
+                'pdp_id' => null,
+                'pdp_reference' => null,
+                'pdp_status' => null,
+                'xml_generated_at' => null,
+                'sent_to_pdp_at' => null,
             ]);
+
+            foreach ($invoice->items as $item) {
+                InvoiceItem::create([
+                    'invoice_id' => $newInvoice->id,
+                    'description' => $item->description,
+                    'quantity' => $item->quantity,
+                    'unit_price_ht' => $item->unit_price_ht,
+                    'tva_rate' => $item->tva_rate,
+                    'line_total_ht' => $item->line_total_ht,
+                ]);
+            }
+
+            return $newInvoice;
+        });
+
+        if ($newInvoice === null) {
+            return redirect()->route('invoices.show', $invoice)
+                ->with('error', 'Vous avez atteint la limite de factures de l’offre gratuite.');
         }
 
         return redirect()
@@ -358,24 +377,27 @@ class InvoiceController extends Controller
             ->with('success', 'La facture a bien été dupliquée.');
     }
 
-    public function xml(Invoice $invoice, InvoiceXmlGenerator $xmlGenerator): Response
+    public function xml(Request $request, Invoice $invoice, InvoiceXmlGenerator $xmlGenerator): Response
     {
         if ($invoice->user_id !== auth()->id()) {
             abort(403);
         }
 
+        abort_unless($invoice->isIssued() && ($request->isMethod('POST') || $invoice->is_electronic), 404);
+
         $invoice->load('client', 'items', 'quote', 'payments', 'user.company');
 
         $xmlContent = $xmlGenerator->generate($invoice);
+        if ($request->isMethod('POST') && ! $invoice->is_electronic) {
+            $invoice->markXmlGenerated();
+        }
 
-        $invoice->markXmlGenerated();
+        $number = preg_replace('/[^a-zA-Z0-9._-]/', '-', $invoice->invoice_number);
 
         return response($xmlContent, 200)
             ->header('Content-Type', 'application/xml; charset=UTF-8')
-            ->header(
-                'Content-Disposition',
-                'attachment; filename="facture-'.$invoice->invoice_number.'.xml"'
-            );
+            ->header('Cache-Control', 'private, no-store')
+            ->header('Content-Disposition', 'attachment; filename="facture-'.$number.'.xml"');
     }
 
     public function create(): View
@@ -402,7 +424,7 @@ class InvoiceController extends Controller
             'items' => ['required', 'array', 'min:1'],
             'items.*' => ['required', 'array'],
             'items.*.tax_treatment' => ['required', 'string', 'in:taxable,franchise,exempt,zero_rated'],
-        ], self::FRENCH_BUSINESS_PROCESS_MESSAGES);
+        ] + $this->billingModeRules(), self::FRENCH_BUSINESS_PROCESS_MESSAGES);
 
         $client = Client::where('user_id', auth()->id())
             ->findOrFail($validated['client_id']);
@@ -410,12 +432,14 @@ class InvoiceController extends Controller
         app(InvoiceFinalizationSummary::class)->assertProfileCompatible(
             $validated['emission_profile'] ?? null, $request->user()->company()->first(), $client, $request->all(),
         );
+        $billingMode = $this->requestedBillingMode($validated);
         $prepared = $linePreparation->prepare($this->translateFiscalItems($request->input('items')));
 
-        DB::transaction(function () use ($validated, $client, $prepared) {
-            if ($validated['action'] === 'issue') {
-                // Même ordre de verrouillage que la finalisation : utilisateur, facture.
-                DB::table('users')->where('id', auth()->id())->lockForUpdate()->firstOrFail();
+        $created = DB::transaction(function () use ($validated, $client, $prepared, $billingMode) {
+            // Same lock as finalization and conversion, before the document and its lines.
+            $user = User::query()->lockForUpdate()->findOrFail(auth()->id());
+            if ($user->remainingFreeInvoices() === 0) {
+                return false;
             }
 
             $invoice = Invoice::create([
@@ -428,7 +452,8 @@ class InvoiceController extends Controller
                 'status' => 'non_payee',
                 'document_status' => 'draft',
                 'french_business_process_type' => $validated['french_business_process_type'] ?? null,
-                'emission_profile' => $validated['emission_profile'] ?? null,
+                'emission_profile' => $billingMode === null ? ($validated['emission_profile'] ?? null) : null,
+                ...($billingMode === null ? [] : ['billing_mode' => $billingMode]),
                 'calculation_version' => 'decimal-v1',
                 'subtotal_ht' => $prepared['totals']['total_ht'],
                 'total_tva' => $prepared['totals']['total_vat'],
@@ -447,6 +472,7 @@ class InvoiceController extends Controller
                 abort_unless($invoice->user_id === auth()->id(), 403);
                 abort_unless($invoice->isDraft(), 409, 'Seul un brouillon peut être validé.');
                 $this->validateStoredFrenchBusinessProcessType($invoice);
+                $this->refreshAutomaticBillingProfile($invoice, finalizing: true);
                 $this->snapshotCapture->captureForFinalization($invoice);
                 if (\App\Services\SuperPdp\SandboxInvoiceProfile::is($invoice)) {
                     $invoice->refresh();
@@ -456,8 +482,15 @@ class InvoiceController extends Controller
                     'document_status' => 'issued',
                 ]);
                 app(InvoiceEmissionPreparation::class)->assertCompleteForFinalization($invoice);
+            } else {
+                $this->refreshAutomaticBillingProfile($invoice);
             }
+            return true;
         });
+
+        if (! $created) {
+            return back()->withInput()->with('error', 'Vous avez atteint la limite de factures de l’offre gratuite.');
+        }
 
         return redirect()
             ->route('invoices.index')
@@ -507,7 +540,11 @@ class InvoiceController extends Controller
             abort_unless(in_array($invoice->calculation_version, [null, 'decimal-v1'], true), 409,
                 'Cette version de calcul n’est pas prise en charge pour la modification.');
 
-            if ($invoice->calculation_version === 'decimal-v1') {
+            $reviewsQuotedLines = $invoice->quote_id !== null && $invoice->billing_mode === Invoice::BILLING_AUTOMATIC
+                && $request->input('billing_mode') === Invoice::BILLING_AUTOMATIC && ! $request->boolean('billing_pdf')
+                && collect($request->input('items'))->contains(fn ($item) => is_array($item)
+                    && (filled($item['unit_code'] ?? null) || filled($item['tax_treatment'] ?? null)));
+            if ($invoice->calculation_version === 'decimal-v1' || $reviewsQuotedLines) {
                 abort_if($invoice->payments()->exists()
                     || ! BigDecimal::of($invoice->amount_paid)->isZero()
                     || $invoice->status !== 'non_payee', 409,
@@ -521,16 +558,18 @@ class InvoiceController extends Controller
                     'due_date' => ['nullable', 'date', 'after_or_equal:date'],
                     'notes' => ['nullable', 'string'],
                     'items' => ['required', 'array', 'min:1'],
-                ], self::FRENCH_BUSINESS_PROCESS_MESSAGES);
+                ] + $this->billingModeRules(), self::FRENCH_BUSINESS_PROCESS_MESSAGES);
                 $client = Client::where('user_id', auth()->id())->findOrFail($validated['client_id']);
+                $billing = $this->billingChanges($invoice, $validated);
                 app(InvoiceFinalizationSummary::class)->assertProfileCompatible(
-                    array_key_exists('emission_profile', $validated) ? $validated['emission_profile'] : $invoice->emission_profile,
+                    $validated['emission_profile'] ?? $billing['emission_profile'],
                     $request->user()->company()->first(), $client, $request->all(), $invoice,
                 );
                 $prepared = $linePreparation->prepare($this->translateFiscalItems($request->input('items')));
 
                 $invoice->update([
-                    'emission_profile' => array_key_exists('emission_profile', $validated) ? $validated['emission_profile'] : $invoice->emission_profile,
+                    ...$billing,
+                    'calculation_version' => 'decimal-v1',
                     'french_business_process_type' => array_key_exists('french_business_process_type', $validated) ? $validated['french_business_process_type'] : $invoice->french_business_process_type,
                     'client_id' => $client->id,
                     'date' => $validated['date'],
@@ -544,6 +583,7 @@ class InvoiceController extends Controller
                 foreach ($prepared['items'] as $item) {
                     $invoice->items()->create($item);
                 }
+                $this->refreshAutomaticBillingProfile($invoice);
 
                 return;
             }
@@ -562,13 +602,14 @@ class InvoiceController extends Controller
                 'items.*.quantity' => ['required', 'numeric', 'min:0.01'],
                 'items.*.unit_price_ht' => ['required', 'numeric', 'min:0'],
                 'items.*.tva_rate' => ['required', 'numeric', 'min:0'],
-            ], self::FRENCH_BUSINESS_PROCESS_MESSAGES);
+            ] + $this->billingModeRules(), self::FRENCH_BUSINESS_PROCESS_MESSAGES);
 
             $client = Client::where('user_id', auth()->id())
                 ->findOrFail($validated['client_id']);
 
+            $billing = $this->billingChanges($invoice, $validated);
             app(InvoiceFinalizationSummary::class)->assertProfileCompatible(
-                array_key_exists('emission_profile', $validated) ? $validated['emission_profile'] : $invoice->emission_profile,
+                $validated['emission_profile'] ?? $billing['emission_profile'],
                 $request->user()->company()->first(), $client, $request->all(), $invoice,
             );
             $subtotalHt = 0;
@@ -585,7 +626,7 @@ class InvoiceController extends Controller
             $totalTtc = $subtotalHt + $totalTva;
 
             $invoice->update([
-                'emission_profile' => array_key_exists('emission_profile', $validated) ? $validated['emission_profile'] : $invoice->emission_profile,
+                ...$billing,
                 'french_business_process_type' => array_key_exists('french_business_process_type', $validated) ? $validated['french_business_process_type'] : $invoice->french_business_process_type,
                 'client_id' => $client->id,
                 'date' => $validated['date'],
@@ -610,6 +651,7 @@ class InvoiceController extends Controller
                     'line_total_ht' => $lineHt,
                 ]);
             }
+            $this->refreshAutomaticBillingProfile($invoice);
         });
 
         return redirect()
@@ -694,6 +736,7 @@ class InvoiceController extends Controller
             }
 
             $this->validateStoredFrenchBusinessProcessType($lockedInvoice);
+            $this->refreshAutomaticBillingProfile($lockedInvoice, finalizing: true);
             $this->snapshotCapture->captureForFinalization($lockedInvoice);
             if (\App\Services\SuperPdp\SandboxInvoiceProfile::is($lockedInvoice)) {
                 $lockedInvoice->refresh();
@@ -726,5 +769,55 @@ class InvoiceController extends Controller
         Validator::make($invoice->only('french_business_process_type'), [
             'french_business_process_type' => ['required', 'string', Rule::in(Invoice::FRENCH_BUSINESS_PROCESS_TYPES)],
         ], self::FRENCH_BUSINESS_PROCESS_MESSAGES)->validate();
+    }
+
+    private function billingModeRules(): array
+    {
+        return [
+            'billing_mode' => ['sometimes', Rule::in([Invoice::BILLING_AUTOMATIC, Invoice::BILLING_PDF])],
+            'billing_pdf' => ['sometimes', 'boolean'],
+        ];
+    }
+
+    private function requestedBillingMode(array $input, ?Invoice $invoice = null): ?string
+    {
+        $profile = array_key_exists('emission_profile', $input) ? $input['emission_profile'] : $invoice?->emission_profile;
+        if ($profile === \App\Services\SuperPdp\SandboxInvoiceProfile::PROFILE) {
+            return null;
+        }
+
+        return ! empty($input['billing_pdf']) ? Invoice::BILLING_PDF : ($input['billing_mode'] ?? $invoice?->billing_mode);
+    }
+
+    private function billingChanges(Invoice $invoice, array $validated): array
+    {
+        $mode = $this->requestedBillingMode($validated, $invoice);
+        $profile = array_key_exists('emission_profile', $validated) ? $validated['emission_profile'] : $invoice->emission_profile;
+
+        return ['emission_profile' => $mode === null ? $profile : null]
+            + ($mode !== null || $invoice->billing_mode !== null ? ['billing_mode' => $mode] : []);
+    }
+
+    private function refreshAutomaticBillingProfile(Invoice $invoice, bool $finalizing = false): void
+    {
+        if ($invoice->billing_mode !== Invoice::BILLING_AUTOMATIC) {
+            return;
+        }
+
+        $company = $invoice->user->company()->lockForUpdate()->first();
+        $client = $invoice->client()->where('user_id', $invoice->user_id)->lockForUpdate()->firstOrFail();
+        $summary = app(InvoiceFinalizationSummary::class)->build($company, $client, [
+            'date' => $invoice->date?->toDateString(),
+            'due_date' => $invoice->due_date?->toDateString(),
+            'french_business_process_type' => $invoice->french_business_process_type,
+        ], $invoice);
+
+        $decision = $summary['billingDecision'];
+        if ($finalizing && (in_array($decision, ['information', 'unsupported'], true)
+            || ($invoice->emission_profile !== null && $decision !== 'electronic'))) {
+            throw ValidationException::withMessages(['billing_mode' => 'Vérifiez le type de facturation dans le brouillon. Complétez les informations indiquées ou choisissez explicitement une facture PDF classique.']);
+        }
+
+        $invoice->update(['emission_profile' => $decision === 'electronic' ? InvoiceEmissionContext::PROFILE : null]);
     }
 }

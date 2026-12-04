@@ -16,6 +16,10 @@
     <div class="min-h-screen bg-gradient-to-br from-slate-50 via-white to-indigo-50 py-10">
         <div class="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
 
+            @if(session('error'))
+                <p role="alert" class="mb-6 rounded-xl bg-amber-50 p-4 text-amber-900">{{ session('error') }}</p>
+            @endif
+
             @if(session('success'))
                 <div class="mb-6 rounded-2xl border border-green-200 bg-green-50 px-4 py-3 text-sm font-medium text-green-700 shadow-sm">
                     {{ session('success') }}
@@ -49,6 +53,8 @@
                                     type="text"
                                     name="company_name"
                                     value="{{ old('company_name', $company->company_name ?? '') }}"
+                                    required
+                                    maxlength="255"
                                     placeholder="Nom entreprise"
                                     class="w-full rounded-2xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-900 placeholder-gray-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
                                 >

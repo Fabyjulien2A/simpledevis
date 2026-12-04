@@ -52,14 +52,10 @@
                             Créez votre compte pour commencer à gérer vos devis et factures simplement.
                         </p>
 
-                        {{-- 👇 AFFICHAGE DU PLAN --}}
-                        @if(request('plan') === 'pro')
+                        @php($plan = old('plan', request()->query('plan')))
+                        @if($plan === 'pro')
                             <p class="mt-3 inline-flex rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">
                                 Offre sélectionnée : Pro
-                            </p>
-                        @elseif(request('plan') === 'business')
-                            <p class="mt-3 inline-flex rounded-full bg-purple-50 px-3 py-1 text-xs font-semibold text-purple-700">
-                                Offre sélectionnée : Business
                             </p>
                         @endif
                     </div>
@@ -67,33 +63,39 @@
                     <form method="POST" action="{{ route('register') }}" class="space-y-5">
                         @csrf
 
-                        {{-- 👇 IMPORTANT : on garde le plan --}}
-                        @if(request('plan'))
-                            <input type="hidden" name="plan" value="{{ request('plan') }}">
+                        @if($plan === 'pro')
+                            <input type="hidden" name="plan" value="pro">
                         @endif
+                        <x-input-error :messages="$errors->get('plan')" role="alert" />
 
                         <!-- Nom -->
                         <div>
                             <x-input-label for="name" :value="__('Nom')" />
-                            <x-text-input id="name" class="block mt-2 w-full" type="text" name="name" required />
+                            <x-text-input id="name" class="block mt-2 w-full" type="text" name="name" :value="old('name')" autocomplete="name"
+                                :aria-invalid="$errors->has('name') ? 'true' : null" :aria-describedby="$errors->has('name') ? 'name-errors' : null" required />
+                            <x-input-error :messages="$errors->get('name')" id="name-errors" class="mt-2" />
                         </div>
 
                         <!-- Email -->
                         <div>
                             <x-input-label for="email" :value="__('Email')" />
-                            <x-text-input id="email" class="block mt-2 w-full" type="email" name="email" required />
+                            <x-text-input id="email" class="block mt-2 w-full" type="email" name="email" :value="old('email')" autocomplete="email"
+                                :aria-invalid="$errors->has('email') ? 'true' : null" :aria-describedby="$errors->has('email') ? 'email-errors' : null" required />
+                            <x-input-error :messages="$errors->get('email')" id="email-errors" class="mt-2" />
                         </div>
 
                         <!-- Password -->
                         <div>
                             <x-input-label for="password" :value="__('Mot de passe')" />
-                            <x-text-input id="password" class="block mt-2 w-full" type="password" name="password" required />
+                            <x-text-input id="password" class="block mt-2 w-full" type="password" name="password" autocomplete="new-password"
+                                :aria-invalid="$errors->has('password') ? 'true' : null" :aria-describedby="$errors->has('password') ? 'password-errors' : null" required />
+                            <x-input-error :messages="$errors->get('password')" id="password-errors" class="mt-2" />
                         </div>
 
                         <!-- Confirm -->
                         <div>
                             <x-input-label for="password_confirmation" :value="__('Confirmation')" />
-                            <x-text-input id="password_confirmation" class="block mt-2 w-full" type="password" name="password_confirmation" required />
+                            <x-text-input id="password_confirmation" class="block mt-2 w-full" type="password" name="password_confirmation" autocomplete="new-password" required />
                         </div>
 
                         <button type="submit"
@@ -102,9 +104,9 @@
                         </button>
                         <p class="mt-4 text-center text-xs text-gray-500">
     En vous inscrivant, vous acceptez les
-    <a href="{{ route('legal.cgv') }}" class="font-medium text-indigo-600 underline">CGV</a>
-    et la
-    <a href="{{ route('legal.confidentialite') }}" class="font-medium text-indigo-600 underline">politique de confidentialité</a>.
+    <a href="{{ route('legal.cgv') }}" class="font-medium text-indigo-600 underline">CGV</a>.
+    La <a href="{{ route('legal.confidentialite') }}" class="font-medium text-indigo-600 underline">politique de confidentialité</a>
+    décrit le traitement de vos données.
 </p>
 
                     </form>

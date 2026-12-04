@@ -16,9 +16,10 @@ use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\PendingRequest;
 use Saloon\Http\Senders\GuzzleSender;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 function directoryCompany(string $number = '001234567'): array
 {
@@ -38,7 +39,6 @@ beforeEach(function () {
         throw new RuntimeException('Aucun SQL autorisé pour la consultation de l’annuaire.');
     });
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     // SDK mocks still initialize Guzzle: provide a transport that cannot open
     // a network connection even when all PHP network primitives are disabled.
     Config::setSenderResolver(fn () => new class extends GuzzleSender
@@ -59,8 +59,6 @@ beforeEach(function () {
 
 afterEach(function () {
     Http::assertNothingSent();
-    Config::setSenderResolver(null);
-    Config::allowStrayRequests();
     if (isset($this->mockClient)) {
         foreach ($this->mockClient->getRecordedResponses() as $response) {
             $request = $response->getPendingRequest();

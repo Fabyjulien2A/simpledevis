@@ -8,6 +8,7 @@ use App\Models\ElectronicInvoiceAttempt;
 use App\Models\ElectronicInvoiceStatus;
 use App\Models\Invoice;
 use App\Models\User;
+use Closure;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use LogicException;
@@ -19,7 +20,7 @@ final class OutgoingEmission
     public function __construct(private readonly EmissionPrerequisites $gate, private readonly EmissionTransport $transport) {}
 
     /** Local status only: no reservation, recovery, reconciliation, event fetch or transport call. */
-    public function consult(User $actor, Invoice $invoice): array
+    public function consult(User $actor, Invoice $invoice, ?string $sessionFingerprint = null): array
     {
         abort_unless($actor->exists && $invoice->user_id === $actor->id, 403);
         $stored = $invoice->newQuery()->findOrFail($invoice->id);
@@ -49,7 +50,7 @@ final class OutgoingEmission
             return $review;
         }
         $simulation = $record->execution_mode === 'test';
-        if (! in_array($record->execution_mode, ['test', 'sandbox'], true)) {
+        if (! in_array($record->execution_mode, ['test', 'sandbox', 'production'], true)) {
             return $review;
         }
         $label = match ($attempt->status) {
@@ -66,9 +67,16 @@ final class OutgoingEmission
             default => 'Une tentative existe déjà. Aucun nouvel envoi ni aucune relance automatique depuis cette page.',
         };
 
+        $grant = HttpEmissionConfirmation::grant($attempt);
+
         return ['state' => $attempt->status, 'label' => $label,
             'date' => ($attempt->finished_at ?? $attempt->created_at)?->copy()->timezone('Europe/Paris')->format('d/m/Y H:i:s'),
-            'simulation' => $simulation, 'messages' => [$reason, 'Un dépôt accepté ne prouve pas la livraison au destinataire.']];
+            'simulation' => $simulation, 'messages' => [$reason, 'Un dépôt accepté ne prouve pas la livraison au destinataire.'],
+            'awaiting_confirmation' => $attempt->status === 'pending' && $attempt->transport_started_at === null && $attempt->claim_token === null,
+            'owner_approval_id' => $grant['owner_approval_id'] ?? null,
+            'business_label' => $record->business_status
+                ? \App\Services\SuperPdp\SuperPdpEventPresentation::fromProvider($record->business_status, null)->label : null,
+            'confirmation_in_session' => HttpEmissionConfirmation::matchesSession($grant, $sessionFingerprint)];
     }
 
     public function reserve(User $actor, Invoice $invoice, string $reference, bool $retryRejected = false): ElectronicInvoiceAttempt
@@ -116,25 +124,33 @@ final class OutgoingEmission
         });
     }
 
-    public function dispatch(User $actor, ElectronicInvoice $record, int $attemptId, ?callable $confirmation = null): ElectronicInvoiceAttempt
+    public function dispatch(User $actor, ElectronicInvoice $record, int $attemptId, ?callable $confirmation = null,
+        ?HttpEmissionConfirmation $sessionConfirmation = null): ElectronicInvoiceAttempt
     {
         $this->assertExecutionTransport();
         $invoice = $this->invoiceFor($record);
         $this->outsideTransaction($invoice);
-        $claim = $this->withRecord($actor, $record, function ($locked, $stored) use ($actor, $attemptId, $confirmation) {
+        $claim = $this->withRecord($actor, $record, function ($locked, $stored) use ($actor, $attemptId, $confirmation, $sessionConfirmation) {
             $attempt = $locked->attempts()->whereKey($attemptId)->lockForUpdate()->firstOrFail();
+            // A stale browser must not reject a reservation refreshed by another session.
+            $sessionConfirmation?->assertCurrentGrant($attempt);
             if ($attempt->status !== 'pending' || $attempt->transport_started_at !== null) {
                 return ['attempt' => $attempt];
             }
             if ((int) $locked->attempts()->max('number') !== $attempt->number) {
                 $this->deny('tentative périmée');
             }
+            if ($this->transport instanceof ProductionEmissionTransport) {
+                abort_unless($confirmation !== null, 403);
+                $confirmation($locked, $attempt, $stored);
+                $this->transport->assertConfirmed($attempt);
+            }
             try {
                 // HTTP confirmation is rechecked under the same lock as the transport claim.
                 if ($confirmation === null && collect($attempt->history)->contains(fn ($entry) => ($entry['reason'] ?? null) === 'http_authorized')) {
                     $this->deny('confirmation HTTP requise pour cette tentative');
                 }
-                if ($confirmation !== null) {
+                if ($confirmation !== null && ! $this->transport instanceof ProductionEmissionTransport) {
                     $confirmation($locked, $attempt, $stored);
                 }
                 $document = $this->gate->authorize($actor, $stored, $locked->document_reference);
@@ -213,7 +229,7 @@ final class OutgoingEmission
     }
 
     /** Seule une preuve POSITIVE permet de résoudre l'inconnu, jamais l'absence dans une liste. */
-    public function reconcile(User $actor, ElectronicInvoice $record, int $attemptId, int $remoteId): ElectronicInvoiceAttempt
+    public function reconcile(User $actor, ElectronicInvoice $record, int $attemptId, ?int $remoteId = null): ElectronicInvoiceAttempt
     {
         $this->assertExecutionTransport();
         $invoice = $this->invoiceFor($record);
@@ -221,27 +237,39 @@ final class OutgoingEmission
         $snapshot = $this->withRecord($actor, $record, function ($locked) use ($attemptId) {
             $attempt = $locked->attempts()->whereKey($attemptId)->lockForUpdate()->firstOrFail();
 
-            return ['record' => $locked, 'attempt' => $attempt];
+            return ['binding' => $this->reconciliationBinding($locked, $attempt), 'attempt' => $attempt];
         });
         $attempt = $snapshot['attempt'];
-        if ($attempt->status !== 'unknown') {
+        $binding = $snapshot['binding'];
+        if ($binding === null || ($remoteId !== null && ($remoteId <= 0
+            || ($binding['remote_invoice'] !== null && $binding['remote_invoice'] !== $remoteId)))) {
             return $attempt;
         }
+        $stillBound = fn () => $this->withRecord($actor, $record, function ($locked) use ($attemptId, $binding) {
+            $current = $locked->attempts()->whereKey($attemptId)->lockForUpdate()->firstOrFail();
+
+            return $this->reconciliationBinding($locked, $current) === $binding;
+        });
         try {
+            $remoteId ??= $binding['remote_invoice'] ?? $this->findInInventory($binding, $stillBound);
+            if ($remoteId === null || ! $stillBound()) {
+                return $attempt->refresh();
+            }
             $remote = $this->transport->lookup($remoteId);
-            $valid = $this->remoteMatches($remote, $snapshot['record']->provider_company_id, $attempt->reference)
+            $valid = $this->remoteMatches($remote, $binding['provider_company'], $binding['attempt_reference'])
                 && $remote['id'] === $remoteId
-                && hash_equals($attempt->cii_sha256, hash('sha256', $this->transport->original($remoteId)));
+                && $stillBound()
+                && hash_equals($binding['document_hash'], hash('sha256', $this->transport->original($remoteId)));
         } catch (Throwable) {
             $valid = false;
         }
         if (! $valid) {
-            return $attempt;
+            return $attempt->refresh();
         }
 
-        return $this->withRecord($actor, $record, function ($locked) use ($attemptId, $remoteId) {
+        return $this->withRecord($actor, $record, function ($locked) use ($attemptId, $remoteId, $binding) {
             $attempt = $locked->attempts()->whereKey($attemptId)->lockForUpdate()->firstOrFail();
-            if ($attempt->status !== 'unknown' || ! $this->bindRemote($locked, $remoteId)) {
+            if ($this->reconciliationBinding($locked, $attempt) !== $binding || ! $this->bindRemote($locked, $remoteId)) {
                 return $attempt;
             }
             $attempt->reconciliation = ['result' => 'positive_remote_match', 'remote_id' => $remoteId,
@@ -252,34 +280,119 @@ final class OutgoingEmission
         });
     }
 
-    /** Une page par appel ; le curseur ne progresse qu'après validation de TOUTE la page. */
-    public function syncEvents(User $actor, ElectronicInvoice $record): array
+    private function findInInventory(array $binding, callable $stillBound): ?int
     {
-        $this->assertExecutionTransport();
-        $this->outsideTransaction($this->invoiceFor($record));
-        $snapshot = $this->withRecord($actor, $record, fn ($locked) => $locked);
+        if (! $this->transport instanceof OutgoingInvoiceInventory) {
+            return null;
+        }
+        $before = $match = $total = null;
+        $seen = 0;
+        for ($pageNumber = 0; $pageNumber < 3 && $stillBound(); $pageNumber++) {
+            $page = $this->transport->outgoingPage($before, 100);
+            $rows = $page['data'] ?? null;
+            $hasBefore = $page['has_before'] ?? null;
+            $count = $page['count'] ?? null;
+            if (! is_array($rows) || ! array_is_list($rows) || count($rows) > 100 || ! is_bool($hasBefore)
+                || ! is_int($count) || ($total !== null && $count !== $total)
+                || ($page['has_after'] ?? null) !== ($pageNumber > 0)
+                || ($rows === [] && $pageNumber > 0)) {
+                return null;
+            }
+            $total = $count;
+            $seen += count($rows);
+            if ($seen > $total || $hasBefore !== ($seen < $total) || ($rows === [] && $hasBefore)) {
+                return null;
+            }
+            foreach ($rows as $row) {
+                $id = $row['id'] ?? null;
+                if (! is_array($row) || ! is_int($id) || $id <= 0 || ($before !== null && $id >= $before)
+                    || (isset($row['external_id']) && ! is_string($row['external_id']))
+                    || ($row['direction'] ?? null) !== 'out' || ($row['company_id'] ?? null) !== $binding['provider_company']) {
+                    return null;
+                }
+                $before = $id;
+                if (($row['external_id'] ?? null) === $binding['attempt_reference']) {
+                    if ($match !== null) {
+                        return null;
+                    }
+                    $match = $id;
+                }
+            }
+            if (! $hasBefore) {
+                return $match;
+            }
+        }
+
+        return null;
+    }
+
+    private function reconciliationBinding(ElectronicInvoice $record, ElectronicInvoiceAttempt $attempt): ?array
+    {
+        if ($record->status !== 'unknown' || $attempt->status !== 'unknown' || $attempt->transport_started_at === null
+            || $record->provider_company_id <= 0 || ! Str::isUuid($attempt->reference)
+            || ! is_string($record->cii_sha256) || ! preg_match('/\A[a-f0-9]{64}\z/', $record->cii_sha256)
+            || $record->cii_sha256 !== $attempt->cii_sha256
+            || $record->provider_invoice_id !== $attempt->provider_invoice_id
+            || (int) $record->attempts()->max('number') !== $attempt->number) {
+            return null;
+        }
+
+        $credential = $this->transport instanceof SandboxSdkEmissionTransport
+            ? $this->transport->reconciliationCredential($attempt->reference) : null;
+
+        return [
+            'provider_company' => $record->provider_company_id, 'remote_invoice' => $record->provider_invoice_id,
+            'environment' => $record->environment, 'provider_binding' => $record->provider_binding_key,
+            'attempt_reference' => $attempt->reference, 'document_reference' => $record->document_reference,
+            'document_hash' => $attempt->cii_sha256, 'claim' => $attempt->claim_token, 'credential' => $credential,
+        ];
+    }
+
+    /** Une page par appel ; le curseur ne progresse qu'après validation de TOUTE la page. */
+    public function syncEvents(User|SandboxOutgoingStatusContext $actor, ElectronicInvoice $record, ?SandboxOutgoingStatusTransport $reader = null,
+        ?Closure $beforeWrite = null): array
+    {
+        if ($reader === null) {
+            if ($actor instanceof SandboxOutgoingStatusContext) {
+                $this->deny('lecteur de statuts sandbox requis');
+            }
+            $this->assertExecutionTransport();
+        } else {
+            $reader->assertAvailable($record);
+        }
+        $invoice = $this->invoiceFor($record);
+        $this->outsideTransaction($invoice);
+        $owner = $actor instanceof SandboxOutgoingStatusContext ? $actor->ownerFor($invoice) : $actor;
+        $snapshot = $this->withRecord($owner, $record, fn ($locked) => $locked, $reader !== null);
         if ($snapshot->status !== 'accepted' || $snapshot->provider_invoice_id === null) {
             $this->deny('dépôt non associé à un identifiant distant');
         }
-        $page = $this->transport->events($snapshot->provider_invoice_id, $snapshot->event_cursor);
+        $read = $reader?->readPage($actor, $snapshot);
+        $page = $read === null ? $this->transport->events($snapshot->provider_invoice_id, $snapshot->event_cursor) : $read['page'];
         if (! is_array($page['data'] ?? null) || ! array_is_list($page['data']) || ! is_bool($page['has_after'] ?? null)
             || ($page['has_after'] && $page['data'] === [])) {
             $this->deny('page d’événements incomplète');
         }
-        $previous = $snapshot->event_cursor ?? 0;
+        $previous = ($read === null ? $snapshot->event_cursor : $read['cursor']) ?? 0;
         foreach ($page['data'] as $event) {
             if (! is_array($event) || ! is_int($event['id'] ?? null) || $event['id'] <= $previous) {
                 $this->deny('ordre des événements invalide');
             }
             $previous = $event['id'];
         }
-        $count = $this->withRecord($actor, $record, function ($locked) use ($actor, $page, $previous) {
-            $count = $this->applyEvents($actor, $locked, $page['data']);
+        $count = $this->withRecord($owner, $record, function ($locked) use ($actor, $page, $previous, $reader, $read, $beforeWrite) {
+            if ($reader === null) {
+                $this->assertExecutionTransport();
+            } else {
+                $reader->assertBinding($actor, $locked, $read['binding'], lock: true);
+                $beforeWrite?->__invoke($locked);
+            }
+            $count = $this->writeEvents($locked, $page['data']);
             $locked->event_cursor = max($locked->event_cursor ?? 0, $previous);
             $locked->save();
 
             return $count;
-        });
+        }, $reader !== null);
 
         return ['processed' => $count, 'has_after' => $page['has_after']];
     }
@@ -291,37 +404,40 @@ final class OutgoingEmission
             $this->deny('liste d’événements attendue');
         }
 
-        return $this->withRecord($actor, $record, function ($locked) use ($events) {
-            if ($locked->status !== 'accepted' || $locked->provider_invoice_id === null) {
-                $this->deny('dépôt non accepté');
-            }
-            $count = 0;
-            foreach ($events as $event) {
-                $event = $this->validateEvent($event, $locked->provider_invoice_id);
-                $key = $locked->environment.':'.$locked->provider_company_id.':'.$event['id'];
-                $hash = hash('sha256', $this->canonical($event));
-                $existing = ElectronicInvoiceStatus::on($locked->getConnectionName())->where('event_key', $key)->first();
-                if ($existing) {
-                    if ($existing->electronic_invoice_id !== $locked->id || ! hash_equals($existing->payload_sha256, $hash)) {
-                        $this->deny('événement dupliqué contradictoire');
-                    }
-                } else {
-                    $status = new ElectronicInvoiceStatus;
-                    $status->setConnection($locked->getConnectionName());
-                    $status->forceFill(['electronic_invoice_id' => $locked->id, 'event_key' => $key,
-                        'provider_event_id' => $event['id'], 'status' => $event['status_code'], 'payload' => $event,
-                        'payload_sha256' => $hash, 'received_at' => now()])->save();
-                    $count++;
-                }
-                if (str_starts_with($event['status_code'], 'fr:') && $event['id'] > ($locked->business_event_id ?? 0)) {
-                    $locked->business_status = $event['status_code'];
-                    $locked->business_event_id = $event['id'];
-                }
-            }
-            $locked->save();
+        return $this->withRecord($actor, $record, fn ($locked) => $this->writeEvents($locked, $events));
+    }
 
-            return $count;
-        });
+    private function writeEvents(ElectronicInvoice $locked, array $events): int
+    {
+        if ($locked->status !== 'accepted' || $locked->provider_invoice_id === null) {
+            $this->deny('dépôt non accepté');
+        }
+        $count = 0;
+        foreach ($events as $event) {
+            $event = $this->validateEvent($event, $locked->provider_invoice_id);
+            $key = $locked->environment.':'.$locked->provider_company_id.':'.$event['id'];
+            $hash = hash('sha256', $this->canonical($event));
+            $existing = ElectronicInvoiceStatus::on($locked->getConnectionName())->where('event_key', $key)->first();
+            if ($existing) {
+                if ($existing->electronic_invoice_id !== $locked->id || ! hash_equals($existing->payload_sha256, $hash)) {
+                    $this->deny('événement dupliqué contradictoire');
+                }
+            } else {
+                $status = new ElectronicInvoiceStatus;
+                $status->setConnection($locked->getConnectionName());
+                $status->forceFill(['electronic_invoice_id' => $locked->id, 'event_key' => $key,
+                    'provider_event_id' => $event['id'], 'status' => $event['status_code'], 'payload' => $event,
+                    'payload_sha256' => $hash, 'received_at' => now()])->save();
+                $count++;
+            }
+            if (str_starts_with($event['status_code'], 'fr:') && $event['id'] > ($locked->business_event_id ?? 0)) {
+                $locked->business_status = $event['status_code'];
+                $locked->business_event_id = $event['id'];
+            }
+        }
+        $locked->save();
+
+        return $count;
     }
 
     private function classify(array $response, int $companyId, string $reference): array
@@ -380,18 +496,19 @@ final class OutgoingEmission
         }
     }
 
-    private function withRecord(User $actor, ElectronicInvoice $record, callable $operation): mixed
+    private function withRecord(User $actor, ElectronicInvoice $record, callable $operation, bool $statusRead = false): mixed
     {
         $invoice = $this->invoiceFor($record);
 
-        return $invoice->getConnection()->transaction(function () use ($actor, $record, $invoice, $operation) {
+        return $invoice->getConnection()->transaction(function () use ($actor, $record, $invoice, $operation, $statusRead) {
             $stored = $this->lockedInvoice($actor, $invoice);
             $locked = ElectronicInvoice::on($stored->getConnectionName())->whereKey($record->id)->lockForUpdate()->firstOrFail();
-            if ($locked->invoice_id !== $stored->id || $locked->dispatch_key !== $this->key($stored) || $locked->execution_mode !== $this->transport->mode()) {
+            if ($locked->invoice_id !== $stored->id || $locked->dispatch_key !== $this->key($stored)
+                || $locked->execution_mode !== ($statusRead ? 'sandbox' : $this->transport->mode())) {
                 $this->deny('registre sortant non autorisé');
             }
 
-            if ($this->transport instanceof SandboxSdkEmissionTransport) {
+            if (! $statusRead && ($this->transport instanceof SandboxSdkEmissionTransport || $this->transport instanceof ProductionEmissionTransport)) {
                 $this->transport->assertRegistryScope($locked);
             }
 
@@ -473,7 +590,7 @@ final class OutgoingEmission
 
     private function assertExecutionTransport(): void
     {
-        if ($this->transport instanceof SandboxSdkEmissionTransport) {
+        if ($this->transport instanceof SandboxSdkEmissionTransport || $this->transport instanceof ProductionEmissionTransport) {
             $this->transport->assertRegistryReady();
 
             return;

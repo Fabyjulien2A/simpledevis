@@ -22,6 +22,7 @@ class ElectronicInvoice extends Model
         'provider_invoice_id' => 'integer',
         'business_event_id' => 'integer',
         'event_cursor' => 'integer',
+        'last_status_sync_at' => 'datetime',
         'request_payload' => 'array',
         'response_payload' => 'array',
         'sent_at' => 'datetime',

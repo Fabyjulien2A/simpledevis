@@ -24,6 +24,29 @@
     <div class="py-8">
 
         <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            @if(session('success'))
+                <p role="status" class="mb-4 rounded-xl bg-emerald-50 p-4 text-emerald-900">{{ session('success') }}</p>
+            @endif
+            @if(session('error'))
+                <p role="alert" class="mb-4 rounded-xl bg-amber-50 p-4 text-amber-900">{{ session('error') }}</p>
+            @endif
+            <div class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-5 ring-1 ring-gray-200">
+                <p class="text-sm text-gray-700">Dernière synchronisation
+                    @if($connection?->last_sync_at)
+                        <time class="font-medium" datetime="{{ $connection->last_sync_at->toIso8601String() }}">{{ $connection->last_sync_at->copy()->timezone('Europe/Paris')->format('d/m/Y à H:i') }}</time>
+                    @else
+                        <span class="font-medium">Jamais</span>
+                    @endif
+                </p>
+                @if($connection?->status === 'connected' && $connection->reception_enabled)
+                    <form method="POST" action="{{ route('electronic-invoicing.sync') }}">
+                        @csrf
+                        <button type="submit" class="rounded-xl bg-gray-900 px-4 py-2 text-sm font-semibold text-white">Synchroniser les factures reçues</button>
+                    </form>
+                @else
+                    <a class="text-sm font-semibold text-indigo-700 underline" href="{{ route('electronic-invoicing.index') }}">Gérer la connexion SUPER PDP</a>
+                @endif
+            </div>
 
             {{-- Recherche et filtres --}}
             <div class="mb-6 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-gray-200">
@@ -181,8 +204,10 @@
                         <p class="mt-2 text-sm text-gray-500">
                             @if(request()->filled('search') || request()->filled('payment_status'))
                                 Aucune facture ne correspond à vos critères.
-                            @else
+                            @elseif($connection?->status === 'connected' && $connection->reception_enabled)
                                 Les factures reçues via SUPER PDP apparaîtront ici.
+                            @else
+                                Vous pourrez consulter ici les factures fournisseurs importées lorsque la réception SUPER PDP sera activée pour votre entreprise.
                             @endif
                         </p>
 

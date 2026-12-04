@@ -8,6 +8,7 @@ use App\Services\InvoiceExportDataBuilder;
 use App\Services\SuperPdp\FrenchSellerIdentifiers;
 use App\Services\SuperPdp\InvoiceEmissionContext;
 use App\Services\SuperPdp\InvoiceRoutingQualification;
+use App\Services\SuperPdp\SandboxInvoiceProfile;
 use App\Services\SuperPdp\SellerEmissionQualification;
 use App\Services\SuperPdp\SuperPdpEmissionEligibilityDiagnostic;
 use Illuminate\Support\Str;
@@ -16,6 +17,10 @@ use Throwable;
 
 final class InvoicePartyVerification
 {
+    private const REQUIRED_LIVE_CHECKS = ['buyer_destination', 'seller_identity', 'seller_session'];
+
+    private const VALIDITY_SECONDS = 900;
+
     public function __construct(
         private readonly InvoiceExportDataBuilder $source,
         private readonly SuperPdpEmissionEligibilityDiagnostic $diagnostic,
@@ -26,9 +31,8 @@ final class InvoicePartyVerification
 
     public function verify(User $actor, Invoice $invoice, string $environment, ?array $responses = null): array
     {
-        $stored = $invoice->newQuery()->findOrFail($invoice->id);
-        abort_unless($actor->exists && $stored->user_id === $actor->id, 403);
-        $report = ['schema_version' => 1, 'id' => (string) Str::uuid(), 'user_id' => $actor->id, 'invoice_id' => $stored->id,
+        $stored = $this->owned($actor, $invoice);
+        $report = ['schema_version' => 1, 'kind' => 'invoice_parties', 'id' => (string) Str::uuid(), 'user_id' => $actor->id, 'invoice_id' => $stored->id,
             'checked_at' => now()->toIso8601String(), 'expected_environment' => in_array($environment, ['sandbox', 'production'], true) ? $environment : null,
             'contract_version' => '1.39.0.beta', 'emission_ready' => false, 'checks' => []];
         if (! $this->diagnostic->diagnose($stored)['local_checks_passed']) {
@@ -37,9 +41,7 @@ final class InvoicePartyVerification
             return $this->finish($actor, $stored, $report);
         }
         $data = $this->source->buildElectronic($stored);
-        $report['source_sha256'] = $this->hash($data);
-        $report['party_snapshot_sha256'] = hash('sha256', $data['party_snapshot']);
-        $report['emission_context_sha256'] = hash('sha256', $data['emission_context']);
+        $report += $this->sourceBinding($data);
         try {
             $gateway = ReadOnlyQualificationGateway::forInvoice($actor, $stored, $environment, $responses);
         } catch (VerificationReadException $exception) {
@@ -47,9 +49,14 @@ final class InvoicePartyVerification
 
             return $this->finish($actor, $stored, $report);
         }
-        $report['expected_provider_company_id'] = $gateway->expectedCompanyId;
-        $report['expected_oauth_client_id'] = $gateway->expectedClientId;
-        $report['expected_api_url'] = config('services.superpdp.api_url');
+        $report += $this->providerBinding($gateway);
+        if ($responses === null && $gateway->credentialBinding !== null) {
+            $report['oauth_binding'] = $gateway->credentialBinding;
+            $prior = $this->matchingReport($actor, $stored, $report);
+            if ($prior !== null && $gateway->credentialsAreCurrent()) {
+                return $prior;
+            }
+        }
         try {
             $observation = $gateway->directory(FrenchSellerIdentifiers::sirenFromSiret($data['buyer']['siret']));
             $qualified = $this->routing->assess($data, $observation->data);
@@ -95,7 +102,8 @@ final class InvoicePartyVerification
         try {
             $fresh = $stored->fresh();
             abort_unless($fresh->user_id === $actor->id, 403);
-            if ($report['source_sha256'] !== $this->hash($this->source->buildElectronic($fresh))) {
+            $credentialChanged = $gateway->credentialBinding !== null && ! $gateway->credentialsAreCurrent();
+            if ($report['source_sha256'] !== $this->hash($this->source->buildElectronic($fresh)) || $credentialChanged) {
                 $report['checks']['source_consistency'] = $this->result('ambiguous', 'invoice_changed_during_verification');
                 foreach ($report['checks'] as &$check) {
                     $check['verified'] = false;
@@ -111,6 +119,105 @@ final class InvoicePartyVerification
         }
 
         return $this->finish($actor, $stored, $report);
+    }
+
+    public function webAvailable(Invoice $invoice): bool
+    {
+        return $invoice->isIssued() && ! SandboxInvoiceProfile::is($invoice) && ! app()->environment('sandbox')
+            && config('services.superpdp.environment') === 'production'
+            && config('superpdp_verification.live_reads_enabled') === true;
+    }
+
+    public function current(User $actor, Invoice $invoice): ?array
+    {
+        $stored = $this->owned($actor, $invoice);
+        if (! $this->webAvailable($stored)) {
+            return null;
+        }
+        try {
+            $gateway = ReadOnlyQualificationGateway::forInvoice($actor, $stored, 'production');
+            if (! $gateway->credentialsAreCurrent()) {
+                return null;
+            }
+            $report = $this->matchingReport($actor, $stored, $this->sourceBinding($this->source->buildElectronic($stored))
+                + $this->providerBinding($gateway) + ['contract_version' => '1.39.0.beta', 'oauth_binding' => $gateway->credentialBinding]);
+            if ($report === null || ! $gateway->credentialsAreCurrent()) {
+                return null;
+            }
+
+            $checks = array_intersect_key($report['checks'], array_flip(self::REQUIRED_LIVE_CHECKS));
+
+            return ['valid_until' => min(
+                min(array_map('strtotime', array_column($checks, 'observed_at'))) + self::VALIDITY_SECONDS,
+                $gateway->credentialBinding['access_expires_at'] - 300,
+            )];
+        } catch (HttpException $exception) {
+            throw $exception;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    private function owned(User $actor, Invoice $invoice): Invoice
+    {
+        $stored = $invoice->newQuery()->findOrFail($invoice->id);
+        abort_unless($actor->exists && $stored->user_id === $actor->id, 403);
+        abort_unless($stored->isIssued(), 404);
+        abort_if(SandboxInvoiceProfile::is($stored), 422);
+
+        return $stored;
+    }
+
+    private function sourceBinding(array $data): array
+    {
+        return ['source_sha256' => $this->hash($data), 'party_snapshot_sha256' => hash('sha256', $data['party_snapshot']),
+            'emission_context_sha256' => hash('sha256', $data['emission_context'])];
+    }
+
+    private function providerBinding(ReadOnlyQualificationGateway $gateway): array
+    {
+        return ['expected_environment' => $gateway->environment, 'expected_provider_company_id' => $gateway->expectedCompanyId,
+            'expected_oauth_client_id' => $gateway->expectedClientId, 'expected_api_url' => config('services.superpdp.api_url')];
+    }
+
+    private function matchingReport(User $actor, Invoice $invoice, array $expected): ?array
+    {
+        try {
+            $report = $this->audit->latestQualifiedParties($actor, $invoice);
+        } catch (\RuntimeException) {
+            return null;
+        }
+        if ($report === null || ! $this->hasFreshLiveEvidence($report)) {
+            return null;
+        }
+        foreach (['contract_version', 'source_sha256', 'party_snapshot_sha256', 'emission_context_sha256',
+            'expected_environment', 'expected_api_url', 'expected_oauth_client_id', 'expected_provider_company_id', 'oauth_binding'] as $key) {
+            if (($report[$key] ?? null) !== $expected[$key]) {
+                return null;
+            }
+        }
+
+        return $report;
+    }
+
+    private function hasFreshLiveEvidence(array $report): bool
+    {
+        if (($report['status'] ?? null) !== 'passed' || ! isset($report['oauth_binding'])) {
+            return false;
+        }
+        $now = now()->timestamp;
+        $minimum = $now - self::VALIDITY_SECONDS;
+        foreach (self::REQUIRED_LIVE_CHECKS as $key) {
+            $check = $report['checks'][$key] ?? [];
+            $observed = is_string($check['observed_at'] ?? null) ? strtotime($check['observed_at']) : false;
+            if (($check['status'] ?? null) !== 'passed' || ($check['source'] ?? null) !== 'live'
+                || ($check['verified'] ?? null) !== true || $observed <= $minimum || $observed > $now
+                || ! is_string($check['response_sha256'] ?? null) || ! preg_match('/\A[a-f0-9]{64}\z/', $check['response_sha256'])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** Parcours général de préparation : destination seule, indépendant du parcours sandbox. */
@@ -237,7 +344,9 @@ final class InvoicePartyVerification
         $required = array_diff_key($report['checks'], array_flip(['seller_bt34_receiving_publication']));
         $states = array_column($required, 'status');
         $report['status'] = in_array('refused', $states, true) ? 'refused' : (in_array('ambiguous', $states, true) ? 'ambiguous' : (in_array('unavailable', $states, true) ? 'unavailable' : 'passed'));
-        $report['audit_reference'] = $this->audit->store($actor, $invoice, $report);
+        $report['audit_reference'] = $this->hasFreshLiveEvidence($report)
+            ? $this->audit->storeQualifiedParties($actor, $invoice, $report)
+            : $this->audit->store($actor, $invoice, $report);
 
         return $report;
     }

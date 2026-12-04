@@ -18,6 +18,15 @@ class Invoice extends Model
 {
     public const FRENCH_BUSINESS_PROCESS_TYPES = ['B1', 'S1', 'M1'];
 
+    public const BILLING_AUTOMATIC = 'automatic';
+
+    public const BILLING_PDF = 'pdf';
+
+    public function reportingAssessments(): HasMany
+    {
+        return $this->hasMany(InvoiceReportingAssessment::class);
+    }
+
     /**
      * Les attributs assignables en masse.
      *
@@ -34,6 +43,7 @@ class Invoice extends Model
         'status',
         'document_status',
         'french_business_process_type',
+        'billing_mode',
         'emission_profile',
         'calculation_version',
         'subtotal_ht',
@@ -204,7 +214,9 @@ class Invoice extends Model
      */
     public function getAmountPaidCalculatedAttribute(): float
     {
-        return (float) $this->payments()->sum('amount');
+        return (float) (array_key_exists('payments_sum_amount', $this->attributes)
+            ? $this->attributes['payments_sum_amount']
+            : $this->payments()->sum('amount'));
     }
 
     /**
@@ -213,9 +225,9 @@ class Invoice extends Model
     public function getRemainingAmountAttribute(): float
     {
         // Total des avoirs définitifs associés à cette facture
-        $totalCredits = (float) $this->creditNotes()
-            ->where('status', 'issued')
-            ->sum('total_ttc');
+        $totalCredits = (float) (array_key_exists('issued_credits_sum', $this->attributes)
+            ? $this->attributes['issued_credits_sum']
+            : $this->creditNotes()->where('status', 'issued')->sum('total_ttc'));
 
         // Montant net de la facture après déduction des avoirs
         $netTotal = max(
@@ -272,12 +284,13 @@ class Invoice extends Model
      */
     public function markXmlGenerated(): void
     {
-        $this->update([
-            'is_electronic' => true,
-            'electronic_format' => 'xml',
-            'pdp_status' => 'generated',
-            'xml_generated_at' => now(),
-        ]);
+        $this->newQuery()->whereKey($this->id)->where('user_id', $this->user_id)
+            ->where('document_status', 'issued')->where('is_electronic', false)->update([
+                'is_electronic' => true,
+                'electronic_format' => 'xml',
+                'pdp_status' => 'generated',
+                'xml_generated_at' => now(),
+            ]);
     }
 
     /**

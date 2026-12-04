@@ -10,6 +10,7 @@ use App\Services\InvoiceExportDataBuilder;
 use App\Services\SuperPdp\CiiDocumentChecks;
 use App\Services\SuperPdp\CiiPreparationEvidence;
 use App\Services\SuperPdp\CiiPreparationGuards;
+use App\Services\SuperPdp\CiiPreparationRegistry;
 use App\Services\SuperPdp\PreparedCiiArchive;
 use App\Services\SuperPdp\SandboxInvoiceEvidence;
 use App\Services\SuperPdp\SandboxInvoiceProfile;
@@ -17,26 +18,85 @@ use App\Services\SuperPdp\SuperPdpEmissionEligibilityDiagnostic;
 use App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder;
 use App\Services\SuperPdp\Verification\VerificationAuditStore;
 use RuntimeException;
+use Throwable;
 
 /** Local reads only. A simulated archive/report can never authorize a deposit. */
 final class SandboxEmissionPrerequisites implements EmissionPrerequisites
 {
     public function __construct(
-        private readonly SandboxEmissionAuthorization $authorization,
+        private SandboxEmissionAuthorization $authorization,
         private readonly PreparedCiiArchive $archives,
         private readonly InvoiceExportDataBuilder $source,
         private readonly SuperPdpEmissionEligibilityDiagnostic $diagnostic,
         private readonly SuperPdpInvoicePayloadBuilder $builder,
         private readonly CiiDocumentChecks $checks,
         private readonly VerificationAuditStore $audits,
+        private readonly CiiPreparationRegistry $registry,
     ) {}
+
+    public function withAuthorization(SandboxEmissionAuthorization $authorization): self
+    {
+        $scoped = clone $this;
+        $scoped->authorization = $authorization;
+
+        return $scoped;
+    }
+
+    /** Read the same private result as the download, independently of deposit approval. */
+    public function preparedArtifact(User $actor, Invoice $invoice): array
+    {
+        try {
+            $reservation = $this->registry->consult($actor, $invoice);
+        } catch (Throwable $error) {
+            throw new RuntimeException('Le résultat CII est inaccessible, altéré ou incompatible avec la facture et le contexte OAuth actuels.', previous: $error);
+        }
+
+        $result = $reservation['result'] ?? null;
+        $artifact = $result['artifact'] ?? null;
+        if (($reservation['state'] ?? null) !== 'completed'
+            || ($result['status'] ?? null) !== 'prepared_validated' || ($artifact['validation_status'] ?? null) !== 'passed') {
+            throw new RuntimeException(match (true) {
+                $reservation === null => 'Aucun résultat CII enregistré pour la facture et le contexte OAuth actuels.',
+                $reservation['state'] === 'running' => 'La préparation du CII est en cours.',
+                ($result['status'] ?? null) === 'prepared_simulation' => 'Le CII disponible provient d’une simulation. Une validation sandbox réelle est requise.',
+                ($artifact['validation_status'] ?? null) === 'failed' => 'La validation du CII a échoué.',
+                default => 'La préparation existante ne fournit pas de CII privé dont la validation a réussi.',
+            });
+        }
+
+        return $artifact;
+    }
+
+    public function matchesPreparedArtifact(User $actor, Invoice $invoice, array $artifact, string $reference, string $sha256): bool
+    {
+        if (! hash_equals($artifact['cii_sha256'], $sha256)) {
+            return false;
+        }
+        if ($artifact['reference'] === $reference) {
+            return true;
+        }
+
+        // Preserve an explicit approval for revalidation of the selected bytes.
+        // authorize() additionally checks the full lineage and fresh SDK evidence.
+        $manifest = $this->archives->readValidated($actor, $invoice, $reference)['manifest'];
+
+        return ($manifest['revalidated_from'] ?? null) === $artifact['reference'] && $manifest['cii_sha256'] === $sha256;
+    }
 
     public function authorize(User $actor, Invoice $invoice, string $reference): EmissionDocument
     {
-        $this->authorization->approval();
+        $connection = $this->authorization->connection($actor->id, $invoice->id, $reference);
+        $document = $this->qualifiedDocument($actor, $invoice, $reference, $connection);
+        $this->authorization->document($document);
+
+        return $document;
+    }
+
+    /** Read-only qualification. A document returned here confers no deposit authority. */
+    public function qualifiedDocument(User $actor, Invoice $invoice, string $reference, SuperPdpConnection $connection): EmissionDocument
+    {
         $stored = $invoice->newQuery()->findOrFail($invoice->id);
         abort_unless($actor->exists && $stored->user_id === $actor->id && $stored->isIssued(), 403);
-        $connection = $this->authorization->connection($actor->id, $stored->id, $reference);
         if (! $this->diagnostic->diagnose($stored)['local_checks_passed']) {
             throw new RuntimeException('Local invoice prerequisites failed.');
         }
@@ -96,11 +156,9 @@ final class SandboxEmissionPrerequisites implements EmissionPrerequisites
                 $this->assertRevalidationProofs($stored, $connection, $m, $report);
             }
         }
-        $document = new EmissionDocument($actor->id, $stored->id, $reference, $archive['xml'],
-            $connection->superpdp_company_id, 'sandbox', 'validated_private_document');
-        $this->authorization->document($document);
 
-        return $document;
+        return new EmissionDocument($actor->id, $stored->id, $reference, $archive['xml'],
+            $connection->superpdp_company_id, 'sandbox', 'validated_private_document');
     }
 
     private function assertRevalidationLineage(User $actor, Invoice $invoice, string $reference, array $archive): void
@@ -127,7 +185,7 @@ final class SandboxEmissionPrerequisites implements EmissionPrerequisites
         }
     }
 
-    private function assertRevalidationProofs(Invoice $invoice, SuperPdpConnection $seller, array $manifest, array $report): void
+    public function assertRevalidationProofs(Invoice $invoice, SuperPdpConnection $seller, array $manifest, array $report): void
     {
         foreach (['payload_sha256', 'cii_sha256'] as $field) {
             if (($report[$field] ?? null) !== $manifest[$field]) {
@@ -184,6 +242,10 @@ final class SandboxEmissionPrerequisites implements EmissionPrerequisites
     public function binding(User $actor, Invoice $invoice, string $reference): string
     {
         $document = $this->authorize($actor, $invoice, $reference);
+        if (SandboxInvoiceProfile::is($invoice) && ! $this->matchesPreparedArtifact($actor, $invoice,
+            $this->preparedArtifact($actor, $invoice), $reference, $document->sha256)) {
+            throw new RuntimeException('Le document autorisé ne correspond pas au résultat CII de la préparation.');
+        }
         $archive = $this->archives->readValidated($actor, $invoice, $reference);
 
         return $this->hash([

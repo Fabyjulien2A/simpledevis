@@ -16,8 +16,17 @@ final class TricatelPublicationScope
 
     public static function assert(User $actor, Company $company, ?SuperPdpConnection $connection = null): void
     {
+        if (PHP_SAPI !== 'cli') {
+            throw new RuntimeException('Contrôle réservé au propriétaire 4 et à Tricatel 4 dans le sandbox isolé.');
+        }
+
+        self::assertOwnedCompany($actor, $company, $connection);
+    }
+
+    public static function assertOwnedCompany(User $actor, Company $company, ?SuperPdpConnection $connection = null): void
+    {
         SandboxDatabaseIsolation::assertConfiguredScope();
-        if (PHP_SAPI !== 'cli' || ! auth()->check() || auth()->id() !== 4 || ! $actor->exists || $actor->id !== 4
+        if (! auth()->check() || auth()->id() !== 4 || ! $actor->exists || $actor->id !== 4
             || ! in_array($actor->getConnectionName(), [null, 'superpdp_sandbox'], true)
             || ! $company->exists || $company->id !== 4 || $company->user_id !== 4 || $company->company_name !== 'Tricatel'
             || ! in_array($company->getConnectionName(), [null, 'superpdp_sandbox'], true)

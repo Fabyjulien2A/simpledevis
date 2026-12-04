@@ -2,14 +2,13 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Company;
 use App\Models\Invoice;
 use App\Models\User;
 use App\Services\InvoiceExportDataBuilder;
 use App\Services\SuperPdp\CiiPreparationEvidence;
 use App\Services\SuperPdp\Emission\SandboxEmissionAuthorization;
-use App\Services\SuperPdp\Emission\SandboxSellerEvidence;
 use App\Services\SuperPdp\SandboxDatabaseIsolation;
+use App\Services\SuperPdp\SandboxEvidenceReader;
 use App\Services\SuperPdp\SandboxInvoiceEvidence;
 use App\Services\SuperPdp\SandboxInvoiceProfile;
 use App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder;
@@ -17,12 +16,10 @@ use App\Services\SuperPdp\Verification\VerificationAuditStore;
 use Bluerock\SuperPdp\Requests\Companies\GetCompanyMeRequest;
 use Bluerock\SuperPdp\Requests\DirectoryEntries\ListDirectoryEntriesRequest;
 use Bluerock\SuperPdp\Requests\Sessions\GetSessionMeRequest;
-use Bluerock\SuperPdp\SuperPdpConnector;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
-use Saloon\Http\PendingRequest;
 use Throwable;
 
 /** Explicitly approved SDK GETs only. No refresh or invoice writes. */
@@ -63,9 +60,7 @@ final class CollectSandboxInvoiceEvidence extends Command
         $db->statement('SET TRANSACTION READ ONLY');
         $db->beginTransaction();
         try {
-            if ($db->selectOne('SELECT DATABASE() AS selected_database')->selected_database !== SandboxDatabaseIsolation::DATABASE) {
-                throw new RuntimeException('Sandbox database mismatch.');
-            }
+            app(SandboxEvidenceReader::class)->assertDatabase($db);
             $this->stage = 'invoice_identity';
             $actor = User::findOrFail(3);
             auth()->setUser($actor); // In-memory guard only; never log in as user 4.
@@ -77,17 +72,9 @@ final class CollectSandboxInvoiceEvidence extends Command
             $data = app(InvoiceExportDataBuilder::class)->buildElectronic($invoice);
             $payload = app(SuperPdpInvoicePayloadBuilder::class)->buildFromData($data);
             $connections = [];
-            foreach ([3 => [1, 18172, '000000002', 'Burger Queen'], 4 => [2, 18171, '000000001', 'Tricatel']] as $id => [$connectionId, $provider, $number, $name]) {
+            foreach ([3, 4] as $id) {
                 $this->stage = 'oauth_local_company_'.$id;
-                $company = Company::whereKey($id)->where('user_id', $id)->firstOrFail();
-                $connection = $company->superPdpConnection()->sole();
-                $connection->assertOAuthContext('sandbox', (string) config('services.superpdp.client_id'), SandboxEmissionAuthorization::API_URL);
-                if ($company->company_name !== $name || $connection->id !== $connectionId
-                    || $connection->superpdp_company_id !== $provider || $connection->directory_identifier !== $number
-                    || $connection->company_id !== $id) {
-                    throw new RuntimeException('Existing OAuth prerequisite unavailable; no refresh permitted.');
-                }
-                $connections[$id] = $connection;
+                $connections[$id] = app(SandboxEvidenceReader::class)->connection($id);
             }
             return [$actor, $invoice, $connections, [
                 'source_sha256' => CiiPreparationEvidence::hash($data),
@@ -105,8 +92,7 @@ final class CollectSandboxInvoiceEvidence extends Command
     private function oauthReady(array $connections): bool
     {
         foreach ($connections as $connection) {
-            if (! $connection->isConnected() || $connection->tokenIsExpired()
-                || ! is_string($connection->access_token) || $connection->access_token === '') {
+            if (! app(SandboxEvidenceReader::class)->ready($connection)) {
                 return false;
             }
         }
@@ -180,33 +166,26 @@ final class CollectSandboxInvoiceEvidence extends Command
                 : [new GetCompanyMeRequest, new GetSessionMeRequest, new ListDirectoryEntriesRequest, new ListDirectoryEntriesRequest];
             foreach ($requests as $index => $request) {
                 $companyId = $this->option('buyer-only') || $index === 3 ? 4 : 3;
-                $expectedUrl = $plan['requests'][$index]['endpoint'];
                 $journal['observations'][$index] = $plan['requests'][$index] + ['query' => [], 'status' => 'intent',
                     'sdk_request' => $request::class, 'at' => now()->toIso8601String(),
                     'credential_sha256' => $credentials[$companyId]];
                 $save();
-                $connector = SuperPdpConnector::withToken($connections[$companyId]->access_token, SandboxEmissionAuthorization::ORIGIN);
-                $connector->tries = 1;
-                $connector->config()->merge(['verify' => true, 'allow_redirects' => false, 'timeout' => 30, 'connect_timeout' => 5]);
-                $connector->middleware()->onRequest(function (PendingRequest $pending) use ($expectedUrl, $hashes, $credentials, $request) {
+                $assertScope = function () use ($hashes, $credentials) {
                     [, , $current, $actual] = $this->scope();
-                    if (! $this->oauthReady($this->option('buyer-only') ? [4 => $current[4]] : $current) || $actual !== $hashes || array_map(fn ($c) => hash('sha256', $c->access_token), $current) !== $credentials
-                        || $pending->getMethod()->value !== 'GET' || $pending->getUrl() !== $expectedUrl
-                        || $pending->getRequest()::class !== $request::class || $pending->query()->all() !== []) {
+                    if (! $this->oauthReady($this->option('buyer-only') ? [4 => $current[4]] : $current)
+                        || $actual !== $hashes || array_map(fn ($c) => hash('sha256', $c->access_token), $current) !== $credentials) {
                         throw new RuntimeException('Collection scope changed before SDK request.');
                     }
-                });
-                $response = $connector->send($request);
-                $journal['observations'][$index] = array_replace($journal['observations'][$index], [
-                    'status' => 'received', 'http_status' => $response->status(),
-                    'source' => $response->isMocked() ? 'simulated' : ($response->isCached() ? 'cached' : 'live'),
-                    'observed_at' => now()->toIso8601String(), 'response_sha256' => hash('sha256', $response->body()),
-                ]);
-                $save(); // Even a refused SDK receipt retains its provenance, never tokens or response bodies.
-                $proofs[$index] = SandboxSellerEvidence::fromResponse($response);
-                if ($proofs[$index]->source !== 'live' || ! $proofs[$index]->usesAccessToken($connections[$companyId]->access_token)) {
-                    throw new RuntimeException('Live matching SDK receipt required.');
-                }
+                };
+                $proofs[$index] = app(SandboxEvidenceReader::class)->read($request, $connections[$companyId], $assertScope,
+                    function ($response) use (&$journal, $index, $save) {
+                        $journal['observations'][$index] = array_replace($journal['observations'][$index], [
+                            'status' => 'received', 'http_status' => $response->status(),
+                            'source' => $response->isMocked() ? 'simulated' : ($response->isCached() ? 'cached' : 'live'),
+                            'observed_at' => now()->toIso8601String(), 'response_sha256' => hash('sha256', $response->body()),
+                        ]);
+                        $save();
+                    });
             }
             [, $fresh, $current, $actual] = $this->scope();
             if (! $this->oauthReady($this->option('buyer-only') ? [4 => $current[4]] : $current) || $actual !== $hashes || array_map(fn ($c) => hash('sha256', $c->access_token), $current) !== $credentials) {

@@ -5,6 +5,7 @@ namespace App\Services\SuperPdp\Verification;
 use App\Models\Company;
 use App\Models\Invoice;
 use App\Models\User;
+use App\Services\SuperPdp\SandboxInvoiceEvidence;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
 
@@ -83,11 +84,58 @@ class VerificationAuditStore
     /** Index privé du dernier contrôle terminé ; les rapports restent immuables. */
     public function storeDestination(User $actor, Invoice $invoice, array $report): string
     {
-        if (($report['kind'] ?? null) !== 'buyer_destination') {
+        return $this->storeIndexed($actor, $invoice, $report, 'buyer_destination', 'destination.latest');
+    }
+
+    public function storeSandboxParties(User $owner, Invoice $invoice, array $report): string
+    {
+        return $this->storeIndexed($owner, $invoice, $report, SandboxInvoiceEvidence::KIND, 'sandbox-parties.latest');
+    }
+
+    public function latestSandboxParties(User $owner, Invoice $invoice): ?array
+    {
+        return $this->latestIndexed($owner, $invoice, SandboxInvoiceEvidence::KIND, 'sandbox-parties.latest');
+    }
+
+    public function storeQualifiedParties(User $actor, Invoice $invoice, array $report): string
+    {
+        return $this->storeIndexed($actor, $invoice, $report, 'invoice_parties', 'qualified-parties.latest');
+    }
+
+    public function latestQualifiedParties(User $actor, Invoice $invoice): ?array
+    {
+        return $this->latestIndexed($actor, $invoice, 'invoice_parties', 'qualified-parties.latest');
+    }
+
+    public function withSandboxPartiesLock(User $owner, Invoice $invoice, callable $operation): mixed
+    {
+        $this->owned($owner, $invoice);
+        $path = $this->directory($owner->id, $invoice->id, true).DIRECTORY_SEPARATOR.'sandbox-parties.lock';
+        if (file_exists($path) || is_link($path)) {
+            $this->path($path);
+        }
+        $stream = fopen($path, 'c+b');
+        if ($stream === false) {
+            throw new RuntimeException('Verrou de vérification indisponible.');
+        }
+        try {
+            if (! flock($stream, LOCK_EX | LOCK_NB) || ! chmod($path, 0600)) {
+                throw new RuntimeException('Une vérification est déjà en cours.');
+            }
+
+            return $operation();
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    private function storeIndexed(User $actor, Invoice $invoice, array $report, string $kind, string $index): string
+    {
+        if (($report['kind'] ?? null) !== $kind) {
             throw new RuntimeException('Type de contrôle non conforme.');
         }
         $reference = $this->store($actor, $invoice, $report);
-        $path = $this->directory($actor->id, $invoice->id, false).DIRECTORY_SEPARATOR.'destination.latest';
+        $path = $this->directory($actor->id, $invoice->id, false).DIRECTORY_SEPARATOR.$index;
         if (file_exists($path) || is_link($path)) {
             $this->path($path);
         }
@@ -110,12 +158,17 @@ class VerificationAuditStore
     /** Lecture locale seulement, sans création de répertoire ou recherche distante. */
     public function latestDestination(User $actor, Invoice $invoice): ?array
     {
+        return $this->latestIndexed($actor, $invoice, 'buyer_destination', 'destination.latest');
+    }
+
+    private function latestIndexed(User $actor, Invoice $invoice, string $kind, string $index): ?array
+    {
         $this->owned($actor, $invoice);
         $folder = Storage::disk('invoice_cii')->path('party-checks/v1/'.$actor->id.'/'.$invoice->id);
         if (! file_exists($folder) && ! is_link($folder)) {
             return null;
         }
-        $path = $this->directory($actor->id, $invoice->id, false).DIRECTORY_SEPARATOR.'destination.latest';
+        $path = $this->directory($actor->id, $invoice->id, false).DIRECTORY_SEPARATOR.$index;
         if (! file_exists($path) && ! is_link($path)) {
             return null;
         }
@@ -133,7 +186,7 @@ class VerificationAuditStore
             fclose($stream);
         }
         $report = $this->read($actor, $invoice, is_string($reference) ? $reference : '');
-        if (($report['kind'] ?? null) !== 'buyer_destination') {
+        if (($report['kind'] ?? null) !== $kind) {
             throw new RuntimeException('Compte rendu de destination attendu.');
         }
 

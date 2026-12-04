@@ -17,6 +17,7 @@ use App\Services\SuperPdp\Verification\VerificationAuditStore;
 use Bluerock\SuperPdp\Requests\InvoiceEvents\ListInvoiceEventsRequest;
 use Bluerock\SuperPdp\Requests\Invoices\CreateInvoiceRequest;
 use Bluerock\SuperPdp\Requests\Invoices\GetInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Invoices\ListInvoicesRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
@@ -418,6 +419,39 @@ it('supports positive reconciliation original GET and event polling through the 
     $mock->assertSentCount(3);
 });
 
+it('reconciles through scoped sandbox inventory only while the approved attempt and OAuth generation hold', function (string $change) {
+    ($this->unlock)();
+    $attempt = ($this->reserve)();
+    MockClient::global([CreateInvoiceRequest::class => MockResponse::make('{}')]);
+    expect($this->service->dispatch($this->owner, $this->record, $attempt->id)->status)->toBe('unknown');
+    MockClient::destroyGlobal();
+    $remote = ($this->remote)($attempt->reference);
+    $mock = MockClient::global([
+        ListInvoicesRequest::class => function ($pending) use ($change, $remote) {
+            expect($pending->query()->all())->toBe(['direction' => 'out', 'order' => 'desc']);
+            return MockResponse::make(['data' => [$remote], 'count' => 1, 'has_before' => false, 'has_after' => false])->throw(function () use ($change) {
+                if ($change === 'credential rotated') {
+                    $this->connection->update(['refresh_token' => 'ROTATED']);
+                }
+
+                return null;
+            });
+        },
+        GetInvoiceRequest::class => fn ($pending) => $pending->query()->get('format') === 'original'
+            ? MockResponse::make($this->xml) : MockResponse::make($remote),
+    ]);
+    if ($change === 'approval missing') {
+        config(['superpdp_emission.authorization.attempt_reference' => null]);
+        expect(fn () => $this->service->reconcile($this->owner, $this->record, $attempt->id))->toThrow(RuntimeException::class);
+    } else {
+        $this->service->reconcile($this->owner, $this->record, $attempt->id);
+    }
+
+    $mock->assertSentCount(match ($change) {'approval missing' => 0, 'credential rotated' => 1, default => 3});
+    expect($attempt->fresh()->status)->toBe($change === 'none' ? 'accepted' : 'unknown')
+        ->and($this->record->fresh()->provider_invoice_id)->toBe($change === 'none' ? 900 : null);
+})->with(['none', 'credential rotated', 'approval missing']);
+
 it('refuses SDK deposits without a committed claimed attempt even with a document approval', function () {
     ($this->unlock)();
     $document = ($this->prepare)();
@@ -447,3 +481,66 @@ it('does not let a sandbox service process a production or simulated registry', 
     expect(fn () => $this->service->recoverInterrupted($this->owner, $this->record, $attempt->id))->toThrow(Exception::class);
     expect($attempt->fresh()->status)->toBe('pending');
 })->with([['test', 'sandbox'], ['sandbox', 'production']]);
+
+it('requires production confirmation, claims one deposit and refreshes the same scoped registration', function (bool $needsReconciliation) {
+    config(['services.superpdp.environment' => 'production', 'superpdp_verification.live_reads_enabled' => true,
+        'superpdp_preparation.production_web_enabled' => true]);
+    $this->connection->update(['environment' => 'production']);
+    $report = array_replace($this->report, ['kind' => 'invoice_parties', 'expected_environment' => 'production',
+        'contract_version' => '1.39.0.beta',
+        'oauth_binding' => \App\Services\SuperPdp\Verification\ReadOnlyQualificationGateway::forInvoice($this->owner, $this->invoice, 'production')->credentialBinding]);
+    $reference = app(VerificationAuditStore::class)->storeQualifiedParties($this->owner, $this->invoice, $report);
+    $manifest = array_replace($this->manifest, ['environment' => 'production', 'verification_reference' => $reference]);
+    $archive = ($this->publish)($manifest);
+    $registry = app(\App\Services\SuperPdp\CiiPreparationRegistry::class);
+    $claim = $registry->reserve($this->owner, $this->invoice, 'api')['claim'];
+    $registry->complete($this->owner, $this->invoice, $claim, ['reference' => $archive, 'cii_sha256' => hash('sha256', $this->xml),
+        'manifest_sha256' => basename($archive)]);
+    $url = fn (string $action) => route('invoices.production-emission', [$this->invoice, $action]);
+    $this->post($url('reserve'))->assertNotFound();
+    config(['superpdp_emission.production_send_enabled' => true]);
+    $this->post($url('refresh'))->assertNotFound();
+    $this->post($url('confirm'))->assertRedirect();
+    $this->post($url('reserve'))->assertStatus(303);
+    $record = ElectronicInvoice::sole();
+    $attempt = $record->attempts()->sole();
+    $remote = ($this->remote)($attempt->reference);
+    $mock = MockClient::global([
+        CreateInvoiceRequest::class => function ($pending) use ($remote, $needsReconciliation, $attempt) {
+            expect($attempt->fresh()->transport_started_at)->not->toBeNull()
+                ->and($pending->query()->get('external_id'))->toBe($attempt->reference)
+                ->and($pending->getMethod()->value)->toBe('POST');
+
+            return MockResponse::make($needsReconciliation ? '{}' : $remote);
+        },
+        ListInvoicesRequest::class => MockResponse::make(['data' => [$remote], 'count' => 1, 'has_before' => false, 'has_after' => false]),
+        GetInvoiceRequest::class => fn ($pending) => $pending->query()->get('format') === 'original'
+            ? MockResponse::make($this->xml) : MockResponse::make($remote),
+        ListInvoiceEventsRequest::class => MockResponse::make(['data' => [[
+            'id' => 905, 'invoice_id' => 900, 'status_code' => 'fr:202', 'status_text' => 'Reçue', 'created_at' => now()->toIso8601String(),
+        ]], 'has_after' => false]),
+    ]);
+    $grantKey = 'production-emission.'.$this->invoice->id;
+    $grant = session()->get($grantKey);
+    $this->withSession([$grantKey => ['expires' => now()->timestamp] + $grant]);
+    $this->get(route('invoices.electronic-preparation', $this->invoice))
+        ->assertDontSee('Confirmer le dépôt')->assertSee('Demander l’envoi électronique');
+    $this->post($url('confirm'))->assertStatus(303)->assertSessionHas('production_emission_error');
+    $this->post($url('reserve'))->assertStatus(303);
+    expect($record->attempts()->sole()->id)->toBe($attempt->id);
+    $this->get(route('invoices.electronic-preparation', $this->invoice))->assertSee('Confirmer le dépôt');
+    $mock->assertSentCount(0);
+    $this->post($url('confirm'))->assertStatus(303);
+    expect($attempt->fresh()->status)->toBe($needsReconciliation ? 'unknown' : 'accepted');
+    $this->travel(61)->seconds();
+    $this->post($url('confirm'))->assertForbidden();
+    config(['superpdp_emission.production_send_enabled' => false, 'superpdp_emission.production_reads_enabled' => true]);
+    $this->post($url('reserve'))->assertNotFound();
+    if ($needsReconciliation) {
+        $this->post($url('refresh'))->assertStatus(303);
+        expect($attempt->fresh()->reconciliation['result'])->toBe('positive_remote_match');
+    }
+    $this->post($url('refresh'))->assertStatus(303);
+    expect($record->fresh()->business_status)->toBe('fr:202')->and($record->attempts()->count())->toBe(1);
+    $mock->assertSentCount($needsReconciliation ? 6 : 3);
+})->with([false, true]);

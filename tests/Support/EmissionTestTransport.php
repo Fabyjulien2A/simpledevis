@@ -12,6 +12,8 @@ final class EmissionTestTransport implements EmissionTransport
 
     public mixed $onSend = null;
 
+    public ?\Closure $onOriginal = null;
+
     public array $remote = [];
 
     public string $bytes = '';
@@ -45,6 +47,8 @@ final class EmissionTestTransport implements EmissionTransport
 
     public function original(int $invoiceId): string
     {
+        ($this->onOriginal)?->__invoke();
+
         return $this->bytes;
     }
 

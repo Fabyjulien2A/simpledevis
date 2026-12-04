@@ -113,7 +113,7 @@ final class CiiPreparationRegistry
         if ($directory === null && $id === null) {
             return null;
         }
-        $context = $this->context($actor, $stored, 'api');
+        $context = $this->context($actor, $stored, 'api', consultation: true);
         $expected = CiiPreparationJournal::key($context['binding']);
         abort_unless($id === null || hash_equals($expected, $id), 403);
         if ($directory === null) {
@@ -149,22 +149,25 @@ final class CiiPreparationRegistry
         return $stored;
     }
 
-    private function context(User $actor, Invoice $invoice, string $mode): array
+    private function context(User $actor, Invoice $invoice, string $mode, bool $consultation = false): array
     {
         $stored = $this->owned($actor, $invoice);
         if (! in_array($mode, ['api', 'simulation'], true) || ($mode === 'simulation' && ! app()->environment('testing'))) {
             throw new RuntimeException('Mode de réservation CII interdit.');
         }
-        $client = $this->guards->configuration();
+        $production = $this->guards->productionContext($stored);
         if (! $this->diagnostic->diagnose($stored)['local_checks_passed']) {
             throw new RuntimeException('Les données figées ne permettent pas une réservation CII.');
         }
         $data = $this->source->buildElectronic($stored);
         $payload = $this->builder->buildFromData($data);
         $company = Company::on($stored->getConnectionName())->where('user_id', $actor->id)->firstOrFail();
-        $connection = $company->superPdpConnection()->firstOrFail();
+        $connection = $production ? $this->guards->productionConnection($stored, $consultation) : $company->superPdpConnection()->firstOrFail();
         // Reading a previous result does not renew tokens or turn old proofs into fresh evidence.
-        $connection->assertOAuthContext('sandbox', $client, Emission\SandboxEmissionAuthorization::API_URL);
+        if (! $production) {
+            $client = $consultation ? $this->guards->consultationClient($stored) : $this->guards->configuration();
+            $connection->assertOAuthContext('sandbox', $client, Emission\SandboxEmissionAuthorization::API_URL);
+        }
         if (! is_int($connection->superpdp_company_id) || $connection->superpdp_company_id <= 0) {
             throw new RuntimeException('Identifiant fournisseur requis pour la réservation CII.');
         }

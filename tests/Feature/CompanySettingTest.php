@@ -22,6 +22,17 @@ afterEach(function () {
     Http::assertNothingSent();
 });
 
+it('requires a business name on creation and keeps the remaining form input', function () {
+    $owner = User::factory()->create();
+    $settings = route('company.edit');
+
+    $this->actingAs($owner)->from($settings)->post(route('company.update'), ['city' => 'Paris'])
+        ->assertRedirect($settings)->assertSessionHasErrors('company_name');
+    $this->get($settings)->assertOk()->assertSee('Renseignez le nom de votre entreprise.')
+        ->assertSee('value="Paris"', false);
+    expect($owner->company()->exists())->toBeFalse();
+});
+
 it('normalizes the submitted number into both columns', function (string $input, string $expected) {
     $this->actingAs($this->owner)->from(route('company.edit'))->post(route('company.update'), ['tva_number' => $input])
         ->assertRedirect(route('company.edit'))->assertSessionHasNoErrors();

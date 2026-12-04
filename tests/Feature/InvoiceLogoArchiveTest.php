@@ -17,14 +17,18 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use Smalot\PdfParser\Parser;
+use Tests\Support\IsolatesInvoiceLogoStorage;
 use Tests\Support\InvoiceLogoFixture;
+
+uses(IsolatesInvoiceLogoStorage::class);
 
 beforeEach(function () {
     expect(config('database.default'))->toBe('sqlite')
         ->and(config('database.connections.sqlite.database'))->toBe(':memory:');
     Http::preventStrayRequests();
-    Storage::fake('public');
-    Storage::fake('invoice_logos');
+    $this->isolateInvoiceLogoStorage();
+    expect(Storage::disk('public')->allFiles())->toBe([])
+        ->and(Storage::disk('invoice_logos')->allFiles())->toBe([]);
     $this->user = User::factory()->create();
     $this->company = $this->user->company()->create(['company_name' => 'Artisan', 'logo' => 'logos/source.png']);
     $this->client = $this->user->clients()->create(['first_name' => 'Marie', 'email' => 'marie@example.test']);
@@ -72,13 +76,46 @@ it('archives the actual PNG JPEG or WebP bytes privately before issuing through 
         ->and(config('filesystems.disks.invoice_logos.serve'))->toBeFalse();
     $parties = app(InvoicePdfPartyData::class)->build($invoice);
     $pdf = app(InvoicePdfRenderer::class)->generate($invoice)['content'];
+    $document = (new Parser)->parseContent($pdf);
+    $images = $document->getObjectsByType('XObject', 'Image');
     expect($parties['logo_path'])->toBe(realpath(Storage::disk('invoice_logos')->path($reference->path())))
         ->and($pdf)->toStartWith('%PDF-')
-        ->and((new Parser)->parseContent($pdf)->getObjectsByType('XObject', 'Image'))->not->toBeEmpty();
+        ->and($images)->not->toBeEmpty();
+    $logo = reset($images);
+    [$width, $height] = getimagesizefromstring($bytes);
+    expect((int) (string) $logo->get('Width'))->toBe($width)
+        ->and((int) (string) $logo->get('Height'))->toBe($height);
     auth()->logout();
     // Les appels sans session utilisent le propriétaire enregistré de la facture.
     expect(app(InvoicePdfPartyData::class)->build($invoice)['logo_path'])->toBe($parties['logo_path']);
 })->with(['png', 'jpg', 'webp'])->with(['draft', 'direct']);
+
+it('embeds a local test image only when Dompdf permits its path', function () {
+    $outside = tempnam(sys_get_temp_dir(), 'invoice-logo-denied-');
+    expect($outside)->toBeString();
+    $this->beforeApplicationDestroyed(static function () use ($outside): void {
+        if (file_exists($outside) && ! unlink($outside)) {
+            throw new RuntimeException('Unable to remove the out-of-chroot test image.');
+        }
+    });
+
+    $inside = realpath(Storage::disk('public')->path('logos/source.png'));
+    expect(file_put_contents($outside, $this->bytes))->toBe(strlen($this->bytes))
+        ->and(file_get_contents($outside))->toBe(file_get_contents($inside));
+
+    $options = app('dompdf')->getOptions();
+    expect($options->getChroot())->toBe([realpath(base_path())])
+        ->and($options->isRemoteEnabled())->toBeFalse()
+        ->and($options->validateLocalUri('file://'.$inside))->toBe([true, null]);
+    [$allowed, $reason] = $options->validateLocalUri('file://'.$outside);
+    expect($allowed)->toBeFalse()->and($reason)->toContain('Options::chroot');
+
+    foreach ([$inside => true, $outside => false] as $path => $permitted) {
+        $pdf = app('dompdf.wrapper')->loadHTML('<img src="'.e('file://'.$path).'">')->output();
+        $images = (new Parser)->parseContent($pdf)->getObjectsByType('XObject', 'Image');
+        expect($images !== [])->toBe($permitted);
+    }
+});
 
 it('deduplicates equal content for one owner across uploads and invoices without touching the existing archive', function () {
     $first = issueLogoInvoice($this);

@@ -88,7 +88,11 @@ class User extends Authenticatable
      */
     public function isSubscribed(): bool
     {
-        return $this->subscribed('default');
+        $subscription = $this->subscription('default');
+
+        return $subscription !== null
+            && in_array($subscription->stripe_status, ['active', 'trialing'], true)
+            && $subscription->valid();
     }
 
     /**

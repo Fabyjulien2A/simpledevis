@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Services\SuperPdp\SuperPdpEventPresentation;
+use Brick\Math\BigDecimal;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -102,7 +104,16 @@ class SupplierInvoice extends Model
     public function events(): HasMany
     {
         return $this->hasMany(ElectronicInvoiceEvent::class)
-            ->orderBy('event_date');
+            ->orderBy('event_date')
+            ->orderBy('superpdp_event_id')
+            ->orderBy('id');
+    }
+
+    public function latestSuperPdpTrackingEvent(): ?SuperPdpEventPresentation
+    {
+        return $this->events->reverse()
+            ->map(fn (ElectronicInvoiceEvent $event) => $event->superPdpPresentation())
+            ->first(fn (SuperPdpEventPresentation $event) => $event->tracksInvoice());
     }
 
     /**
@@ -169,26 +180,32 @@ public function payments(): HasMany
  */
 public function refreshPaymentTotals(): void
 {
-    $totalPaid = (float) $this->payments()
-        ->sum('amount');
-
-    $remainingAmount = max(
-        0,
-        (float) $this->total_ttc - $totalPaid
-    );
+    $totalPaid = $this->paymentTotal();
+    $remainingAmount = BigDecimal::max('0.00', BigDecimal::of($this->total_ttc)->minus($totalPaid));
 
     $paymentStatus = match (true) {
-        $totalPaid <= 0 => 'unpaid',
-        $remainingAmount > 0 => 'partial',
+        $totalPaid->isLessThanOrEqualTo(0) => 'unpaid',
+        $remainingAmount->isPositive() => 'partial',
         default => 'paid',
     };
 
     $this->update([
-        'paid_amount' => $totalPaid,
-        'remaining_amount' => $remainingAmount,
+        'paid_amount' => (string) $totalPaid,
+        'remaining_amount' => (string) $remainingAmount,
         'payment_status' => $paymentStatus,
     ]);
 }
 
+    public function remainingAfterPayments(?int $excludedPaymentId = null): BigDecimal
+    {
+        return BigDecimal::max('0.00', BigDecimal::of($this->total_ttc)->minus($this->paymentTotal($excludedPaymentId)));
+    }
+
+    private function paymentTotal(?int $excludedPaymentId = null): BigDecimal
+    {
+        $sum = $this->payments()->reorder()->when($excludedPaymentId !== null, fn ($query) => $query->whereKeyNot($excludedPaymentId))->sum('amount');
+
+        return BigDecimal::of(is_float($sum) ? sprintf('%.2F', $sum) : $sum);
+    }
 
 }

@@ -1,7 +1,7 @@
 <x-app-layout>
 
     <x-slot name="header">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-3">
 
             <div>
                 <h2 class="text-2xl font-bold text-gray-900">
@@ -13,7 +13,7 @@
                 </p>
             </div>
 
-            <div class="flex items-center gap-3">
+            <div class="flex flex-wrap items-center justify-end gap-3">
 
                 <a
                     href="{{ route('supplier-invoices.index') }}"
@@ -21,6 +21,14 @@
                 >
                     ← Retour
                 </a>
+                @if($supplierInvoice->direction === 'in' && $supplierInvoice->superpdp_invoice_id && $supplierInvoice->superpdp_company_id)
+                    <form method="POST" action="{{ route('supplier-invoices.events.sync', $supplierInvoice) }}">
+                        @csrf
+                        <button class="rounded-xl border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+                            Actualiser les statuts
+                        </button>
+                    </form>
+                @endif
 
             </div>
 
@@ -90,12 +98,14 @@
             </div>
 
             <div class="flex flex-wrap items-center gap-2 lg:justify-end">
-
-                <span
-                    class="inline-flex rounded-full bg-white/20 px-5 py-2 text-sm font-semibold text-white backdrop-blur"
-                >
-                    {{ $supplierInvoice->statusLabel() }}
-                </span>
+                @if($trackingEvent = $supplierInvoice->latestSuperPdpTrackingEvent())
+                    <div class="flex items-center gap-2">
+                        <span class="text-sm text-white">Dernier événement de suivi</span>
+                        <span class="inline-flex rounded-full px-5 py-2 text-sm font-semibold {{ $trackingEvent->badgeClass() }}">
+                            {{ $trackingEvent->label }}
+                        </span>
+                    </div>
+                @endif
 
                 <span class="inline-flex rounded-full bg-emerald-400/20 px-4 py-2 text-sm font-semibold text-emerald-50 ring-1 ring-emerald-200/30">
                     Synchronisée
@@ -603,7 +613,7 @@
     {{-- Erreurs --}}
     @if($errors->any())
 
-        <div class="mt-6 rounded-2xl border border-red-200 bg-red-50 px-5 py-4">
+        <div role="alert" class="mt-6 rounded-2xl border border-red-200 bg-red-50 px-5 py-4">
 
             <p class="text-sm font-semibold text-red-700">
                 Le paiement n’a pas pu être enregistré.
@@ -620,14 +630,21 @@
     @endif
 
     {{-- Formulaire --}}
-    @if($supplierInvoice->payment_status !== 'paid')
+    @if($editingPayment || $supplierInvoice->payment_status !== 'paid')
 
         <form
+            id="reglement-fournisseur"
             method="POST"
-            action="{{ route('supplier-invoices.payments.store', $supplierInvoice) }}"
+            action="{{ $editingPayment
+                ? route('supplier-invoices.payments.update', [$supplierInvoice, $editingPayment])
+                : route('supplier-invoices.payments.store', $supplierInvoice) }}"
             class="mt-6 space-y-5"
         >
             @csrf
+            @if($editingPayment)
+                @method('PUT')
+                <h4 class="font-semibold text-gray-900">Modifier le règlement du {{ $editingPayment->paid_at->format('d/m/Y') }}</h4>
+            @endif
 
             <div class="grid gap-5 md:grid-cols-2">
 
@@ -646,12 +663,8 @@
                             id="amount"
                             step="0.01"
                             min="0.01"
-                            max="{{ $supplierInvoice->remaining_amount ?? $supplierInvoice->total_ttc }}"
-                            value="{{ old(
-                                'amount',
-                                $supplierInvoice->remaining_amount
-                                    ?? $supplierInvoice->total_ttc
-                            ) }}"
+                            max="{{ $paymentLimit }}"
+                            value="{{ old('amount', $editingPayment?->amount ?? $paymentLimit) }}"
                             class="w-full rounded-xl border-gray-300 pr-12 focus:border-blue-500 focus:ring-blue-500"
                             required
                         >
@@ -674,7 +687,7 @@
                         type="date"
                         name="paid_at"
                         id="paid_at"
-                        value="{{ old('paid_at', now()->format('Y-m-d')) }}"
+                        value="{{ old('paid_at', $editingPayment?->paid_at->format('Y-m-d') ?? now()->format('Y-m-d')) }}"
                         class="w-full rounded-xl border-gray-300 focus:border-blue-500 focus:ring-blue-500"
                         required
                     >
@@ -698,25 +711,16 @@
                             Sélectionner
                         </option>
 
-                        <option value="virement" @selected(old('method') === 'virement')>
-                            Virement
-                        </option>
-
-                        <option value="carte" @selected(old('method') === 'carte')>
-                            Carte bancaire
-                        </option>
-
-                        <option value="cheque" @selected(old('method') === 'cheque')>
-                            Chèque
-                        </option>
-
-                        <option value="especes" @selected(old('method') === 'especes')>
-                            Espèces
-                        </option>
-
-                        <option value="prelevement" @selected(old('method') === 'prelevement')>
-                            Prélèvement
-                        </option>
+                        @php
+                            $methods = ['virement' => 'Virement', 'carte' => 'Carte bancaire', 'cheque' => 'Chèque', 'especes' => 'Espèces', 'prelevement' => 'Prélèvement'];
+                            $selectedMethod = old('method', $editingPayment?->method);
+                        @endphp
+                        @if(is_string($selectedMethod) && $selectedMethod !== '' && ! isset($methods[$selectedMethod]))
+                            <option value="{{ $selectedMethod }}" selected>{{ $selectedMethod }}</option>
+                        @endif
+                        @foreach($methods as $method => $label)
+                            <option value="{{ $method }}" @selected($selectedMethod === $method)>{{ $label }}</option>
+                        @endforeach
                     </select>
                 </div>
 
@@ -732,7 +736,7 @@
                         type="text"
                         name="reference"
                         id="reference"
-                        value="{{ old('reference') }}"
+                        value="{{ old('reference', $editingPayment?->reference) }}"
                         placeholder="Ex. VIR-2026-001"
                         class="w-full rounded-xl border-gray-300 focus:border-blue-500 focus:ring-blue-500"
                     >
@@ -754,16 +758,19 @@
                     rows="3"
                     placeholder="Commentaire facultatif"
                     class="w-full rounded-xl border-gray-300 focus:border-blue-500 focus:ring-blue-500"
-                >{{ old('notes') }}</textarea>
+                >{{ old('notes', $editingPayment?->notes) }}</textarea>
             </div>
 
-            <div class="flex justify-end">
+            <div class="flex flex-wrap justify-end gap-3">
+                @if($editingPayment)
+                    <a href="{{ route('supplier-invoices.show', $supplierInvoice) }}" class="rounded-xl border px-5 py-3 text-sm font-semibold text-gray-700">Annuler la modification</a>
+                @endif
 
                 <button
                     type="submit"
                     class="inline-flex items-center justify-center rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-blue-700"
                 >
-                    Enregistrer le paiement
+                    {{ $editingPayment ? 'Enregistrer la modification' : 'Enregistrer le paiement' }}
                 </button>
 
             </div>
@@ -862,13 +869,12 @@
         {{ $payment->paid_at->format('d/m/Y') }}
     </span>
 
-    <button
-        type="button"
+    <a
+        href="{{ route('supplier-invoices.show', ['supplierInvoice' => $supplierInvoice, 'modifier_paiement' => $payment->id]) }}#reglement-fournisseur"
         class="rounded-lg bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-700 transition hover:bg-blue-100"
-        onclick="editSupplierPayment({{ $payment->id }})"
     >
         Modifier
-    </button>
+    </a>
 
     <form
         method="POST"
@@ -930,239 +936,10 @@
                 {{-- Contenu --}}
                 <div class="p-6 sm:p-8">
 
-                    @if($supplierInvoice->events->isEmpty())
-
-                        <div class="rounded-2xl border border-dashed border-gray-300 bg-gray-50 px-6 py-10 text-center">
-
-                            <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-gray-200 text-gray-500">
-
-                                <svg
-                                    xmlns="http://www.w3.org/2000/svg"
-                                    fill="none"
-                                    viewBox="0 0 24 24"
-                                    stroke-width="1.5"
-                                    stroke="currentColor"
-                                    class="h-6 w-6"
-                                >
-                                    <path
-                                        stroke-linecap="round"
-                                        stroke-linejoin="round"
-                                        d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
-                                    />
-                                </svg>
-
-                            </div>
-
-                            <p class="mt-4 text-sm font-semibold text-gray-700">
-                                Aucun événement disponible
-                            </p>
-
-                            <p class="mt-1 text-sm text-gray-500">
-                                Les événements apparaîtront ici après synchronisation
-                                avec SUPER PDP.
-                            </p>
-
-                        </div>
-
-                    @else
-
-                        <div class="relative">
-
-                            @foreach($supplierInvoice->events as $event)
-
-                                @php
-                                    $eventLabel = match ($event->status) {
-                                        'fr:202' => 'Facture reçue',
-                                        'fr:203' => 'Facture en traitement',
-                                        'fr:204' => 'Facture acceptée',
-                                        'fr:205' => 'Facture rejetée',
-                                        default => $event->event_type
-                                            ?: 'Événement SUPER PDP',
-                                    };
-
-                                    $eventDescription = match ($event->status) {
-                                        'fr:202' => 'La facture a été reçue par la plateforme.',
-                                        'fr:203' => 'La facture est en cours de traitement.',
-                                        'fr:204' => 'La facture a été acceptée.',
-                                        'fr:205' => 'La facture a été rejetée.',
-                                        default => $event->event_type
-                                            ?: 'Un nouvel événement a été enregistré.',
-                                    };
-
-                                    $eventCircleColor = match ($event->status) {
-                                        'fr:202' => 'bg-blue-100 text-blue-700 ring-blue-200',
-                                        'fr:203' => 'bg-amber-100 text-amber-700 ring-amber-200',
-                                        'fr:204' => 'bg-green-100 text-green-700 ring-green-200',
-                                        'fr:205' => 'bg-red-100 text-red-700 ring-red-200',
-                                        default => 'bg-gray-100 text-gray-700 ring-gray-200',
-                                    };
-
-                                    $eventBadgeColor = match ($event->status) {
-                                        'fr:202' => 'bg-blue-50 text-blue-700',
-                                        'fr:203' => 'bg-amber-50 text-amber-700',
-                                        'fr:204' => 'bg-green-50 text-green-700',
-                                        'fr:205' => 'bg-red-50 text-red-700',
-                                        default => 'bg-gray-100 text-gray-700',
-                                    };
-                                @endphp
-
-                                <div class="relative flex gap-5">
-
-                                    {{-- Colonne de la timeline --}}
-                                    <div class="flex flex-col items-center">
-
-                                        <div class="z-10 flex h-11 w-11 shrink-0 items-center justify-center rounded-full ring-4 {{ $eventCircleColor }}">
-
-                                            @switch($event->status)
-
-                                                @case('fr:202')
-                                                    <svg
-                                                        xmlns="http://www.w3.org/2000/svg"
-                                                        fill="none"
-                                                        viewBox="0 0 24 24"
-                                                        stroke-width="1.7"
-                                                        stroke="currentColor"
-                                                        class="h-5 w-5"
-                                                    >
-                                                        <path
-                                                            stroke-linecap="round"
-                                                            stroke-linejoin="round"
-                                                            d="M3 16.5V21h18v-4.5M12 3v13.5m0 0 4.5-4.5M12 16.5 7.5 12"
-                                                        />
-                                                    </svg>
-                                                    @break
-
-                                                @case('fr:203')
-                                                    <svg
-                                                        xmlns="http://www.w3.org/2000/svg"
-                                                        fill="none"
-                                                        viewBox="0 0 24 24"
-                                                        stroke-width="1.7"
-                                                        stroke="currentColor"
-                                                        class="h-5 w-5"
-                                                    >
-                                                        <path
-                                                            stroke-linecap="round"
-                                                            stroke-linejoin="round"
-                                                            d="M12 6v6l4 2m5-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"
-                                                        />
-                                                    </svg>
-                                                    @break
-
-                                                @case('fr:204')
-                                                    <svg
-                                                        xmlns="http://www.w3.org/2000/svg"
-                                                        fill="none"
-                                                        viewBox="0 0 24 24"
-                                                        stroke-width="1.7"
-                                                        stroke="currentColor"
-                                                        class="h-5 w-5"
-                                                    >
-                                                        <path
-                                                            stroke-linecap="round"
-                                                            stroke-linejoin="round"
-                                                            d="m4.5 12.75 6 6 9-13.5"
-                                                        />
-                                                    </svg>
-                                                    @break
-
-                                                @case('fr:205')
-                                                    <svg
-                                                        xmlns="http://www.w3.org/2000/svg"
-                                                        fill="none"
-                                                        viewBox="0 0 24 24"
-                                                        stroke-width="1.7"
-                                                        stroke="currentColor"
-                                                        class="h-5 w-5"
-                                                    >
-                                                        <path
-                                                            stroke-linecap="round"
-                                                            stroke-linejoin="round"
-                                                            d="M6 18 18 6M6 6l12 12"
-                                                        />
-                                                    </svg>
-                                                    @break
-
-                                                @default
-                                                    <span class="text-sm font-bold">
-                                                        •
-                                                    </span>
-
-                                            @endswitch
-
-                                        </div>
-
-                                        @if(!$loop->last)
-                                            <div class="my-2 min-h-16 w-px flex-1 bg-gray-200"></div>
-                                        @endif
-
-                                    </div>
-
-                                    {{-- Informations de l’événement --}}
-                                    <div class="min-w-0 flex-1 pb-8">
-
-                                        <div class="rounded-2xl border border-gray-100 bg-gray-50 p-5">
-
-                                            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-
-                                                <div>
-
-                                                    <div class="flex flex-wrap items-center gap-2">
-
-                                                        <h4 class="font-semibold text-gray-900">
-                                                            {{ $eventLabel }}
-                                                        </h4>
-
-                                                        @if($event->status)
-                                                            <span class="rounded-full px-2.5 py-1 text-xs font-semibold {{ $eventBadgeColor }}">
-                                                                {{ $event->status }}
-                                                            </span>
-                                                        @endif
-
-                                                    </div>
-
-                                                    <p class="mt-2 text-sm leading-6 text-gray-600">
-                                                        {{ $eventDescription }}
-                                                    </p>
-
-                                                    @if(
-                                                        $event->event_type
-                                                        && $event->event_type !== $eventLabel
-                                                        && $event->event_type !== $eventDescription
-                                                    )
-                                                        <p class="mt-2 text-xs text-gray-400">
-                                                            Message SUPER PDP :
-                                                            {{ $event->event_type }}
-                                                        </p>
-                                                    @endif
-
-                                                </div>
-
-                                                <div class="shrink-0 text-left sm:text-right">
-
-                                                    <p class="text-sm font-medium text-gray-700">
-                                                        {{ $event->event_date?->format('d/m/Y') ?? 'Date inconnue' }}
-                                                    </p>
-
-                                                    <p class="mt-1 text-xs text-gray-500">
-                                                        {{ $event->event_date?->format('H:i') ?? '' }}
-                                                    </p>
-
-                                                </div>
-
-                                            </div>
-
-                                        </div>
-
-                                    </div>
-
-                                </div>
-
-                            @endforeach
-
-                        </div>
-
-                    @endif
+                    <x-superpdp-event-timeline :events="$supplierInvoice->events->map(fn ($event) => [
+                        'presentation' => $event->superPdpPresentation(),
+                        'at' => $event->event_date,
+                    ])" />
 
                 </div>
 
@@ -1171,11 +948,5 @@
 
 
     </div>
-
-    <script>
-function editSupplierPayment(id) {
-    alert('La modification du paiement #' + id + ' sera disponible à l’étape suivante.');
-}
-</script>
 
 </x-app-layout>

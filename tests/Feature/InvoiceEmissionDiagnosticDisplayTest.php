@@ -41,6 +41,28 @@ afterEach(function () {
     Http::assertNothingSent();
 });
 
+it('generates the internal XML once by POST and downloads it without changing invoice state', function () {
+    $url = route('invoices.xml', $this->invoice);
+    $this->actingAs(User::factory()->create())->get($url)->assertForbidden();
+    $this->post($url)->assertForbidden();
+    $this->actingAs($this->owner)->get($url)->assertNotFound();
+    expect($this->invoice->fresh()->xml_generated_at)->toBeNull();
+
+    $this->post($url)->assertOk()->assertHeader('Content-Type', 'application/xml; charset=UTF-8')
+        ->assertSee('<Invoice>', false);
+    $generated = $this->invoice->fresh()->getRawOriginal();
+    expect($generated['xml_generated_at'])->not->toBeNull();
+    $this->travel(2)->minutes();
+    $this->get($url)->assertOk()->assertHeader('Cache-Control', 'no-store, private');
+    $this->post($url)->assertOk();
+    expect($this->invoice->fresh()->getRawOriginal())->toBe($generated);
+
+    $draft = $this->owner->invoices()->create(['client_id' => $this->invoice->client_id, 'date' => now()->toDateString(),
+        'document_status' => 'draft', 'status' => 'non_payee']);
+    $this->post(route('invoices.xml', $draft))->assertNotFound();
+    expect($draft->fresh()->xml_generated_at)->toBeNull();
+});
+
 it('shows the real diagnostic for the owner with missing context and readable messages', function () {
     $response = $this->actingAs($this->owner)->get(route('invoices.show', $this->invoice))
         ->assertOk()->assertViewIs('invoices.show')

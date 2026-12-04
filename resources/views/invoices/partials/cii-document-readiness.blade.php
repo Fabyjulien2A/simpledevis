@@ -24,7 +24,7 @@
             <a href="{{ route('invoices.cii-download', ['invoice' => $invoice, 'reservation' => $ciiResult['download_id']]) }}" class="inline-block text-sm font-semibold text-indigo-700 underline">{{ $ciiResult['simulation'] ? 'Télécharger le document de simulation' : ($ciiResult['state'] === 'validated' ? 'Télécharger le CII validé' : 'Télécharger le CII non validé') }}</a>
         @endif
     </div>
-    <p class="mt-2 text-sm text-gray-600">Ce bilan consulte uniquement les données figées, la connexion locale et les preuves déjà enregistrées. Aucun appel SUPER PDP, renouvellement OAuth ou document n’est déclenché.</p>
+    @if($ciiResult['state'] === 'none')
     <div class="mt-4 grid gap-4 md:grid-cols-2">
         @foreach($ciiReadiness['groups'] as $key => $group)
             <div class="rounded-xl border border-gray-200 p-4" data-cii-prerequisite="{{ $key }}">
@@ -35,7 +35,7 @@
                 @elseif($key === 'evidence')
                     <p class="mt-2 text-sm text-gray-600">Identité du vendeur, session vendeur et destination acheteur : trois preuves distinctes, réelles et récentes sont exigées. Une adresse déclarée ou une publication ne les remplace pas.</p>
                 @elseif($key === 'oauth')
-                    <p class="mt-2 text-sm text-gray-600">La connexion enregistrée doit correspondre au client et à l’environnement sandbox attendus. Elle ne prouve pas le routage.</p>
+                    <p class="mt-2 text-sm text-gray-600">La connexion enregistrée doit correspondre au client et à l’environnement SUPER PDP attendus.</p>
                 @else
                     <p class="mt-2 text-sm text-gray-600">L’autorisation doit être explicite, limitée à cette facture et à ses empreintes, et valable au maximum quinze minutes.</p>
                 @endif
@@ -49,20 +49,15 @@
             </div>
         @endforeach
     </div>
-    @if($ciiReadiness['can_prepare'] && $ciiResult['state'] === 'none')
-        <p class="mt-4 text-sm text-gray-700">La préparation sandbox demandera une conversion et une validation distantes du document. Elle ne transmet pas la facture à son destinataire.</p>
+    @if($ciiReadiness['can_prepare'])
+        <p class="mt-4 text-sm text-gray-700">Cette action demande à SUPER PDP de convertir et de valider le document CII. L’envoi au destinataire est une action distincte.</p>
         <form method="POST" action="{{ route('invoices.request-cii-preparation', $invoice) }}" class="mt-4">
             @csrf
             <button type="submit" class="rounded-xl bg-indigo-700 px-5 py-3 text-sm font-semibold text-white">Préparer le document CII</button>
         </form>
     @else
-        <p id="cii-preparation-unavailable" class="mt-4 text-sm font-medium text-amber-900">{{ !$ciiReadiness['web_preparation_enabled'] ? 'Le parcours web de préparation CII n’est pas activé. Le bouton reste désactivé, même si les prérequis locaux sont réunis.' : 'La préparation reste bloquée par les prérequis ci-dessus ou par un résultat déjà enregistré. Aucune relance automatique.' }}</p>
+        <p id="cii-preparation-unavailable" class="mt-4 text-sm font-medium text-amber-900">{{ !$ciiReadiness['web_preparation_enabled'] ? 'Le parcours web de préparation CII n’est pas activé. Le bouton reste désactivé, même si les prérequis locaux sont réunis.' : 'Consultez les prérequis ci-dessus pour préparer ce document.' }}</p>
         <button type="button" disabled aria-describedby="cii-preparation-unavailable" class="mt-4 cursor-not-allowed rounded-xl bg-gray-200 px-5 py-3 text-sm font-semibold text-gray-600">Préparer le document CII</button>
     @endif
-    <ul class="mt-4 list-disc space-y-1 pl-5 text-sm text-gray-700">
-        <li>Document CII non produit par cette consultation.</li>
-        <li>Validation du CII non effectuée par cette consultation.</li>
-        <li>Une validation CII ne prouve pas le routage et n’autorise pas l’émission.</li>
-        <li>Envoi électronique interdit depuis cette page.</li>
-    </ul>
+    @endif
 </section>

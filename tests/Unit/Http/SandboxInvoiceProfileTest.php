@@ -9,43 +9,55 @@ use App\Services\InvoiceExportDataBuilder;
 use App\Services\SuperPdp\CiiDocumentChecks;
 use App\Services\SuperPdp\CiiPreparationEvidence;
 use App\Services\SuperPdp\CiiPreparationRegistry;
+use App\Services\SuperPdp\CiiWebPreparationAuthorization;
 use App\Services\SuperPdp\Emission\InvoiceEmissionReadiness;
 use App\Services\SuperPdp\Emission\SandboxEmissionAuthorization;
 use App\Services\SuperPdp\Emission\SandboxSellerEvidence;
 use App\Services\SuperPdp\SandboxDatabaseIsolation;
+use App\Services\SuperPdp\SandboxCiiPreparationGateway;
+use App\Services\SuperPdp\SandboxEvidenceReader;
 use App\Services\SuperPdp\SandboxInvoiceEvidence;
 use App\Services\SuperPdp\SandboxInvoiceProfile;
+use App\Services\SuperPdp\SandboxPartyVerification;
 use App\Services\SuperPdp\PreparedCiiArchive;
 use App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder;
 use App\Services\SuperPdp\Verification\VerificationAuditStore;
+use Bluerock\SuperPdp\Requests\Companies\GetCompanyMeRequest;
+use Bluerock\SuperPdp\Requests\DirectoryEntries\ListDirectoryEntriesRequest;
 use Bluerock\SuperPdp\Requests\Invoices\ConvertInvoiceRequest;
 use Bluerock\SuperPdp\Requests\Invoices\CreateInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Sessions\GetSessionMeRequest;
 use Bluerock\SuperPdp\Requests\ValidationReports\CreateValidationReportRequest;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Request;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\SQLiteConnection;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\URL;
 use Saloon\Config;
 use Saloon\Enums\Method;
 use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\PendingRequest;
 use Saloon\Http\Response;
+use Saloon\Http\Senders\GuzzleSender;
 use Saloon\Repositories\ArrayStore;
 use Tests\Support\IsolatedEmissionDatabase;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\Support\SandboxOwnInvoiceCii;
 use Tests\TestCase;
 
-uses(TestCase::class, IsolatedEmissionDatabase::class);
+uses(TestCase::class, IsolatedEmissionDatabase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     $this->setUpIsolatedEmissionDatabase();
     $this->withoutVite();
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     $this->sdk = MockClient::global([]);
     $this->expectedSdkCalls = 0;
     Storage::fake('invoice_cii');
@@ -70,6 +82,7 @@ beforeEach(function () {
     $this->client = $this->owner->clients()->create(['client_type' => 'professional', 'company_name' => 'Tricatel',
         'country_code' => 'FR', 'siret' => null, 'address' => 'Adresse client de test', 'postal_code' => '69001', 'city' => 'Lyon']);
     $memory = DB::connection()->getPdo();
+    $memory->sqliteCreateFunction('DATABASE', static fn () => SandboxDatabaseIsolation::DATABASE);
     $this->app->instance('env', 'sandbox');
     config(['app.env' => 'sandbox', 'database.default' => SandboxDatabaseIsolation::CONNECTION,
         'database.connections' => [SandboxDatabaseIsolation::CONNECTION => ['driver' => 'mysql', 'host' => 'forbidden.invalid',
@@ -119,6 +132,24 @@ beforeEach(function () {
             $proof('directory_entries', ['data' => [['id' => 8, 'company' => $seller, 'identifier' => '0225:315143296_18172',
                 'directory' => 'peppol', 'status' => 'created', 'is_replyto' => false]]]),
             SandboxSellerEvidence::fromResponse(($this->receipt)('directory_entries', $buyerBody, $source, 'OFFLINE-ACCESS-4')));
+    };
+    $this->webCii = function (): Invoice {
+        config(['app.url' => 'http://127.0.0.1:8000', 'superpdp_preparation.web_enabled' => true,
+            'superpdp_preparation.live_enabled' => true, 'superpdp_preparation.web_owner_authorization' => true]);
+        $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
+
+        return Invoice::orderByDesc('id')->firstOrFail();
+    };
+    $this->webCiiProof = function (Invoice $invoice, array $changes = []): array {
+        $report = ($this->evidence)($invoice);
+        unset($report['audit_reference']);
+        $report['checks']['seller_directory'] = $report['checks']['seller_identity'];
+        $report['payload_sha256'] = CiiPreparationEvidence::hash(app(SuperPdpInvoicePayloadBuilder::class)->build($invoice));
+        $report['expires_at'] = min(array_map(fn ($check) => strtotime($check['observed_at']), $report['checks'])) + 900;
+        $report = array_replace_recursive($report, $changes);
+        $report['audit_reference'] = app(VerificationAuditStore::class)->storeSandboxParties($this->owner, $invoice, $report);
+
+        return $report;
     };
     $this->publishCii = function ($invoice, $manifest, $xml) {
         $bytes = json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
@@ -224,10 +255,276 @@ afterEach(function () {
     Http::assertNothingSent();
     $this->sdk->assertSentCount($this->expectedSdkCalls);
     MockClient::destroyGlobal();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
     $this->travelBack();
 });
+
+it('shows no CII attempt in shared storage with the preparation client unset', function () {
+    $invoice = ($this->webCii)();
+    Storage::disk('invoice_cii')->makeDirectory('preparation-reservations');
+    config(['superpdp_preparation.sandbox_client_id' => null, 'superpdp_preparation.web_enabled' => false,
+        'superpdp_preparation.live_enabled' => false]);
+    $this->get(route('invoices.electronic-preparation', $invoice))->assertOk()
+        ->assertSee('Aucune préparation CII effectuée')->assertDontSee('Préparation interrompue ou résultat incertain');
+    expect(Storage::disk('invoice_cii')->allFiles())->toBe([]);
+});
+
+it('authorizes conversion and validation for one POST from the latest private report', function (string $case) {
+    $this->freezeTime();
+    $invoice = ($this->webCii)();
+    $before = $invoice->getRawOriginal();
+    if ($case === 'oauth deadline') {
+        app(SandboxEvidenceReader::class)->connection(3)->update(['access_token_expires_at' => now()->addMinutes(6)]);
+    }
+    $data = app(InvoiceExportDataBuilder::class)->buildElectronic($invoice);
+    $payload = app(SuperPdpInvoicePayloadBuilder::class)->build($invoice);
+    $report = ($this->webCiiProof)($invoice, $case === 'evidence deadline' ? ['expires_at' => now()->addMinute()->timestamp] : []);
+    $xml = SandboxOwnInvoiceCii::xml($payload);
+    $deadline = $case !== 'complete';
+    if ($deadline) {
+        Config::globalMiddleware()->onResponse(function (Response $response) {
+            if ($response->getPendingRequest()->getRequest() instanceof ConvertInvoiceRequest) {
+                $this->travel(61)->seconds();
+            }
+        });
+    }
+    $this->sdk->addResponses([
+        ConvertInvoiceRequest::class => MockResponse::make($xml, 200, ['Content-Type' => 'application/xml']),
+        CreateValidationReportRequest::class => MockResponse::make(PreparedCiiFixture::report($xml)),
+    ]);
+    $url = route('invoices.request-cii-preparation', $invoice);
+    $screen = $this->get(route('invoices.electronic-preparation', $invoice))->assertOk()
+        ->assertSee('Aucune préparation CII effectuée')->assertSee($url);
+    expect($screen->viewData('ciiReadiness')['can_prepare'])->toBeTrue();
+    expect(config('superpdp_preparation.authorization'))->toBeNull();
+    $this->sdk->assertNothingSent();
+
+    $this->post($url, ['_token' => $this->csrf, 'verification_reference' => 'forged', 'approved_by' => 'browser'])
+        ->assertStatus(303)->assertSessionHas('cii_request_status', 'review');
+    $this->expectedSdkCalls = $deadline ? 1 : 2;
+    $slot = app(CiiPreparationRegistry::class)->consult($this->owner, $invoice);
+    expect($slot['state'])->toBe('review_required');
+    $package = app(PreparedCiiArchive::class)->read($this->owner, $invoice, $slot['result']['artifact']['reference']);
+    expect($package['manifest']['verification_reference'])->toBe($report['audit_reference'])
+        ->and($package['manifest']['source_sha256'])->toBe(CiiPreparationEvidence::hash($data))
+        ->and($package['manifest']['validation']['source'])->toBe($deadline ? 'not_called' : 'simulated')
+        ->and($package['manifest']['ready_for_emission'])->toBeFalse();
+    $this->post($url, ['_token' => $this->csrf])->assertStatus(303);
+    expect($invoice->fresh()->getRawOriginal())->toBe($before)
+        ->and(config('superpdp_preparation.authorization'))->toBeNull()
+        ->and(ElectronicInvoiceAttempt::count())->toBe(0);
+})->with(['complete', 'evidence deadline', 'oauth deadline']);
+
+it('starts preparation from the invoice without authorizing or reserving dispatch', function () {
+    $this->freezeTime();
+    $invoice = ($this->webCii)();
+    ($this->webCiiProof)($invoice);
+    config(['superpdp_emission.http_sandbox_enabled' => true, 'superpdp_emission.http_sandbox_owner_enabled' => true]);
+    URL::forceRootUrl(config('app.url'));
+    (require database_path('migrations/2026_11_23_000001_create_sandbox_invoice_emission_controls.php'))->up();
+    $payload = app(SuperPdpInvoicePayloadBuilder::class)->build($invoice);
+    $xml = SandboxOwnInvoiceCii::xml($payload);
+    $this->sdk->addResponses([
+        ConvertInvoiceRequest::class => MockResponse::make($xml, 200, ['Content-Type' => 'application/xml']),
+        CreateValidationReportRequest::class => MockResponse::make(PreparedCiiFixture::report($xml)),
+    ]);
+    $route = route('invoices.request-electronic-emission', $invoice);
+    $this->get(route('invoices.show', $invoice))->assertOk()
+        ->assertSee('name="step" value="prepare"', false);
+    $this->sdk->assertNothingSent();
+    $this->post($route, ['_token' => $this->csrf, 'step' => 'prepare'])->assertStatus(303)
+        ->assertSessionHas('emission_request_messages');
+    $this->post($route, ['_token' => $this->csrf, 'step' => 'prepare'])->assertStatus(303);
+    $this->expectedSdkCalls = 2;
+
+    expect(ElectronicInvoiceAttempt::count())->toBe(0)
+        ->and(DB::table('sandbox_invoice_emission_controls')->count())->toBe(0);
+});
+
+it('blocks autonomous CII when the private evidence or sandbox prerequisites fail', function (string $case) {
+    $this->freezeTime();
+    $invoice = ($this->webCii)();
+    if ($case === 'uncertain') {
+        $slot = app(CiiPreparationRegistry::class)->reserve($this->owner, $invoice, 'api');
+        app(CiiPreparationRegistry::class)->uncertain($this->owner, $invoice, $slot['claim']);
+    }
+    if ($case !== 'missing') {
+        $report = ($this->webCiiProof)($invoice, match ($case) {
+            'expired' => ['expires_at' => now()->timestamp],
+            'payload' => ['payload_sha256' => str_repeat('0', 64)],
+            'simulated' => ['checks' => ['seller_directory' => ['verified' => false, 'source' => 'simulated']]],
+            'not passed' => ['status' => 'pending_buyer'],
+            default => [],
+        });
+        if ($case === 'integrity') {
+            Storage::disk('invoice_cii')->put(substr($report['audit_reference'], strlen('invoice-')), '{}');
+        }
+    }
+    match ($case) {
+        'inactive' => config(['superpdp_preparation.live_enabled' => false]),
+        'client' => config(['superpdp_preparation.sandbox_client_id' => 'other-client']),
+        'database' => $invoice->getConnection()->getPdo()->sqliteCreateFunction('DATABASE', static fn () => 'other-db'),
+        'origin' => config(['app.url' => 'https://outside.invalid']),
+        default => null,
+    };
+    $screen = $this->get(route('invoices.electronic-preparation', $invoice))->assertOk();
+    if ($case === 'uncertain') {
+        $screen->assertSee('Préparation interrompue ou résultat incertain');
+        expect($screen->viewData('ciiResult')['state'])->toBe('review');
+    } else {
+        expect($screen->viewData('ciiReadiness')['can_prepare'])->toBeFalse();
+    }
+    $screen->assertDontSee(route('invoices.request-cii-preparation', $invoice));
+    $this->post(route('invoices.request-cii-preparation', $invoice), ['_token' => $this->csrf, 'verification_reference' => 'forged'])
+        ->assertStatus(303)->assertSessionHas('cii_request_status', $case === 'uncertain' ? 'review' : 'refused');
+    expect(config('superpdp_preparation.authorization'))->toBeNull()
+        ->and(ElectronicInvoiceAttempt::count())->toBe(0);
+})->with(['missing', 'expired', 'payload', 'simulated', 'not passed', 'integrity', 'inactive', 'client', 'database', 'origin', 'uncertain']);
+
+it('rejects a request approval for another invoice even when its own proofs pass', function () {
+    $invoice = ($this->webCii)();
+    $report = ($this->webCiiProof)($invoice);
+    $source = app(InvoiceExportDataBuilder::class);
+    $builder = app(SuperPdpInvoicePayloadBuilder::class);
+    $approval = CiiWebPreparationAuthorization::issue($this->owner, $invoice, $source->buildElectronic($invoice),
+        $builder->build($invoice), app(SandboxEvidenceReader::class)->connection(3), $report);
+    $other = ($this->webCii)();
+    $otherProof = ($this->webCiiProof)($other);
+    expect(fn () => SandboxCiiPreparationGateway::forInvoice($this->owner, $other,
+        CiiPreparationEvidence::hash($source->buildElectronic($other)), $otherProof['audit_reference'], authorization: $approval))
+        ->toThrow(RuntimeException::class, 'son périmètre a changé');
+    expect(config('superpdp_preparation.authorization'))->toBeNull();
+});
+
+it('verifies a new sandbox invoice through separate seller and signed buyer actions', function (string $outcome) {
+    $this->freezeTime();
+    $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    $original = $invoice->getRawOriginal();
+    $seller = route('invoices.sandbox-parties.seller', $invoice);
+    $page = route('invoices.electronic-preparation', $invoice);
+    $this->app->bind(ValidateCsrfToken::class, fn ($app) => new class($app, $app['encrypter']) extends ValidateCsrfToken
+    {
+        protected function runningUnitTests()
+        {
+            return false;
+        }
+    });
+    $calls = [];
+    $this->partialMock(SandboxEvidenceReader::class, function ($mock) use (&$calls, $outcome) {
+        $mock->shouldReceive('read')->andReturnUsing(function ($request, $connection, $check) use (&$calls, $outcome) {
+            $check();
+            $owner = $connection->company_id;
+            expect(auth()->id())->toBe($owner);
+            expect($connection->access_token)->toBe('OFFLINE-ACCESS-'.$owner);
+            $calls[] = [$owner, $request::class];
+            if ($owner === 4 && $outcome === 'timeout') {
+                throw new RuntimeException('REMOTE-SECRET');
+            }
+            $identity = ['id' => $owner === 3 ? 18172 : 18171, 'number_scheme' => 'sandbox',
+                'number' => $owner === 3 ? '000000002' : '000000001', 'env' => 'sandbox', 'country' => 'FR',
+                'formal_name' => $owner === 3 ? 'Burger Queen' : 'Tricatel'];
+            [$path, $body] = match ($request::class) {
+                GetCompanyMeRequest::class => ['companies/me', $identity],
+                GetSessionMeRequest::class => ['oauth2_sessions/me', ['client_id' => 'isolated-client',
+                    'company_verification_status' => 'verified', 'user_identity_verification_status' => 'verified']],
+                ListDirectoryEntriesRequest::class => ['directory_entries', ['data' => [[
+                    'id' => 9, 'company' => $identity, 'identifier' => '0225:315143296_'.$identity['id'],
+                    'directory' => 'peppol', 'status' => 'created', 'is_replyto' => $owner === 4 && $outcome === 'refused',
+                ]]]],
+            };
+
+            return SandboxSellerEvidence::fromResponse(($this->receipt)($path, $body, 'live', $connection->access_token));
+        });
+    });
+    $this->get($page)->assertOk()->assertSee('Vérification nécessaire');
+    $this->post($seller)->assertStatus(419);
+    $this->actingAs($this->buyer)->post($seller, ['_token' => $this->csrf])->assertForbidden();
+    $this->actingAs($this->owner)->post($seller, ['_token' => $this->csrf, 'company_id' => 4])
+        ->assertStatus(303)->assertRedirect($page);
+    $this->get($page)->assertOk()->assertSee('En attente de Tricatel')->assertDontSee('OFFLINE-ACCESS');
+    $pending = app(SandboxPartyVerification::class)->sellerStatus($this->owner, $invoice);
+    $link = $pending['approval_link'];
+    expect($pending['expires_at'])->toBe(now()->addMinutes(15)->timestamp);
+    parse_str(parse_url($link, PHP_URL_QUERY), $linkQuery);
+    expect($linkQuery['expires'])->toBe((string) $pending['expires_at']);
+    $this->get($link)->assertForbidden();
+    $this->post($link, ['_token' => $this->csrf])->assertForbidden();
+
+    auth()->logout();
+    $this->get($link)->assertRedirect(route('login'));
+    $this->actingAs($this->buyer)->get($link)->assertOk()->assertSee('Vérifier la destination Tricatel')
+        ->assertDontSee($invoice->invoice_number)->assertDontSee('OFFLINE-ACCESS');
+    $this->get($link.'&unexpected=1')->assertForbidden();
+    $this->post($link)->assertStatus(419);
+    if ($outcome === 'expired') {
+        $this->travel(16)->minutes();
+        $this->post($link, ['_token' => $this->csrf])->assertForbidden();
+    } elseif ($outcome === 'changed') {
+        DB::table('invoices')->where('id', $invoice->id)->update(['due_date' => '2026-12-20']);
+        $this->get($link)->assertSee('Vérification expirée');
+        $this->post($link, ['_token' => $this->csrf])->assertStatus(303);
+    } else {
+        $this->post($link, ['_token' => $this->csrf])->assertStatus(303)->assertRedirect($link);
+        $this->post($link, ['_token' => $this->csrf])->assertStatus(303);
+    }
+
+    $this->actingAs($this->owner)->get($page)->assertOk()
+        ->assertSee(match ($outcome) {
+            'passed' => 'Vérification réussie',
+            'expired', 'changed' => 'Vérification expirée',
+            default => 'Erreur de vérification',
+        })->assertDontSee('REMOTE-SECRET')->assertDontSee('OFFLINE-ACCESS')->assertDontSee('payload_sha256');
+    $report = app(VerificationAuditStore::class)->latestSandboxParties($this->owner, $invoice);
+    expect($calls)->toBe(array_merge([
+        [3, GetCompanyMeRequest::class], [3, GetSessionMeRequest::class], [3, ListDirectoryEntriesRequest::class],
+    ], in_array($outcome, ['expired', 'changed'], true) ? [] : [[4, ListDirectoryEntriesRequest::class]]));
+    expect($report['status'])->toBe(match ($outcome) {
+        'passed' => 'passed', 'expired', 'changed' => 'pending_buyer', 'timeout' => 'error', default => 'refused',
+    })->and(json_encode($report))->not->toContain('OFFLINE-ACCESS', 'REMOTE-SECRET');
+    expect(ElectronicInvoice::count())->toBe(0)->and(ElectronicInvoiceAttempt::count())->toBe(0);
+    expect(config('superpdp_preparation.authorization'))->toBeNull();
+    expect(config('superpdp_emission.authorization'))->toBeNull();
+    if ($outcome === 'passed') {
+        $data = app(InvoiceExportDataBuilder::class)->buildElectronic($invoice);
+        $connection = app(SandboxEvidenceReader::class)->connection(3);
+        expect(app(CiiPreparationEvidence::class)->assess($this->owner, $invoice, $data, $connection, $report['audit_reference'])['live'])
+            ->toBeTrue();
+    }
+    if ($outcome !== 'changed') {
+        expect($invoice->fresh()->getRawOriginal())->toBe($original);
+    }
+})->with(['passed', 'expired', 'changed', 'timeout', 'refused']);
+
+it('rate limits verification and refuses drafts without sending to SUPER PDP', function () {
+    $this->post(route('invoices.store'), array_replace($this->body, ['action' => 'draft']))->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    $url = route('invoices.sandbox-parties.seller', $invoice);
+    for ($attempt = 0; $attempt < 3; $attempt++) {
+        $this->post($url, ['_token' => $this->csrf])->assertNotFound();
+    }
+    $this->post($url, ['_token' => $this->csrf])->assertStatus(429);
+});
+
+it('fails closed when sandbox OAuth context is wrong or an SDK receipt is simulated', function (string $case) {
+    $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    $url = route('invoices.sandbox-parties.seller', $invoice);
+    if ($case === 'production') {
+        $this->app->instance('env', 'production');
+        $this->post($url, ['_token' => $this->csrf])->assertForbidden();
+
+        return;
+    }
+    if ($case === 'client') {
+        DB::table('superpdp_connections')->where('id', 1)->update(['oauth_client_id' => 'foreign-client']);
+    } else {
+        $this->sdk->addResponse(MockResponse::make(['id' => 18172], 200), GetCompanyMeRequest::class);
+        $this->expectedSdkCalls = 1;
+    }
+    $this->post($url, ['_token' => $this->csrf])->assertStatus(303)->assertSessionHas('sandbox_parties_error');
+    $this->get(route('invoices.electronic-preparation', $invoice))->assertSee('Erreur de vérification')
+        ->assertDontSee('En attente de Tricatel')->assertDontSee('Vérification réussie');
+})->with(['production', 'client', 'simulated']);
 
 it('preserves the sandbox documentary buyer diagnostic without inventing replyto values', function ($classification, $expectedStatus, $expectedReason) {
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
@@ -584,6 +881,7 @@ it('runs HTTP conversion and validation through the existing reservation once an
     $this->expectedSdkCalls = 2;
     $slot = app(CiiPreparationRegistry::class)->consult($this->owner, $invoice);
     expect($slot['state'])->toBe('review_required')->and($slot['result']['status'])->toBe('prepared_simulation');
+    $this->get(route('invoices.show', $invoice))->assertOk()->assertSee('Le CII disponible provient d’une simulation.');
     $this->post(route('invoices.request-cii-preparation', $invoice), ['_token' => $this->csrf])->assertStatus(303);
     expect($invoice->fresh()->getRawOriginal())->toBe($before)->and(DB::table('electronic_invoice_attempts')->count())->toBe(0);
 });
@@ -592,16 +890,23 @@ it('uses OutgoingEmission for this new test profile and never duplicates accepte
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
     $invoice = Invoice::sole();
     $before = $invoice->getRawOriginal();
-    $artifact = ($this->validated)($invoice, ($this->evidence)($invoice));
-    $this->post(route('invoices.request-electronic-emission', $invoice), ['_token' => $this->csrf, 'step' => 'reserve'])->assertStatus(303);
+    $artifact = ($this->validated)($invoice, ($this->webCiiProof)($invoice));
+    $result = app(CiiPreparationRegistry::class)->consult($this->owner, $invoice);
+    $download = $this->get(route('invoices.cii-download', [$invoice, $result['reservation_id']]))->assertOk();
+    $xml = $download->getContent();
+    $this->get(route('invoices.show', $invoice))->assertOk()->assertSee('Ce bouton réserve une tentative.')->assertDontSee($artifact['reference']);
+    $this->post(route('invoices.request-electronic-emission', $invoice), ['_token' => $this->csrf, 'step' => 'reserve',
+        'document_reference' => 'untrusted', 'cii_sha256' => str_repeat('0', 64)])->assertStatus(303);
     $grant = session('emission_confirmation.'.$invoice->id);
     $attempt = ElectronicInvoiceAttempt::sole();
     expect($attempt->reference)->toBe($grant['uuid'])->not->toBe($invoice->invoice_number)
-        ->and($attempt->transport_started_at)->toBeNull();
+        ->and($attempt->transport_started_at)->toBeNull()
+        ->and(ElectronicInvoice::sole()->document_reference)->toBe($artifact['reference']);
     $this->sdk->assertNothingSent();
-    $this->sdk->addResponses([CreateInvoiceRequest::class => function ($pending) use ($outcome, $attempt, $artifact) {
+    $this->sdk->addResponses([CreateInvoiceRequest::class => function ($pending) use ($outcome, $attempt, $artifact, $xml) {
         expect(DB::transactionLevel())->toBe(0)->and($attempt->fresh()->transport_started_at)->not->toBeNull()
             ->and($pending->query()->get('external_id'))->toBe($attempt->reference)
+            ->and($pending->body()->all())->toBe($xml)
             ->and(hash('sha256', $pending->body()->all()))->toBe($artifact['cii_sha256']);
 
         return match ($outcome) {
@@ -621,7 +926,7 @@ it('uses OutgoingEmission for this new test profile and never duplicates accepte
     $this->get(route('invoices.show', $invoice))->assertOk()->assertSee(SandboxInvoiceProfile::NOTICE);
 })->with(['accepted', 'rejected', 'unknown']);
 
-it('selects and reserves the exact revalidation independently of the preparation journal', function () {
+it('selects the exact approved revalidation of the CII recorded in the preparation journal', function () {
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
     $invoice = Invoice::sole();
     [$original, $revalidated] = ($this->revalidated)($invoice);
@@ -653,6 +958,47 @@ it('refuses a revalidation with stale or mismatched document lineage or qualific
     'wrong parent fingerprint', 'different XML bytes', 'reused report', 'wrong proof fingerprint', 'wrong buyer identity',
     'wrong seller credential', 'wrong proof source']);
 
+it('reports the exact sandbox preparation or approval blocker without reserving or calling the SDK', function ($case, $group, $message) {
+    $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
+    $invoice = Invoice::sole();
+    $artifact = ($this->validated)($invoice, ($this->webCiiProof)($invoice));
+    $storage = Storage::disk('invoice_cii');
+    $result = app(CiiPreparationRegistry::class)->consult($this->owner, $invoice);
+    $journalPath = 'preparation-reservations/'.$result['reservation_id'].'.jsonl';
+    $archivePath = substr($artifact['reference'], strlen('invoice-cii/'));
+
+    if ($case === 'other archive') {
+        $archive = app(PreparedCiiArchive::class)->readValidated($this->owner, $invoice, $artifact['reference']);
+        $archive['manifest']['validation']['response_sha256'] = str_repeat('b', 64);
+        $other = ($this->publishCii)($invoice, $archive['manifest'], $archive['xml']);
+        config(['superpdp_emission.authorization.document_reference' => $other['reference']]);
+    }
+    match ($case) {
+        'no approval' => config(['superpdp_emission.authorization' => null, 'superpdp_emission.sandbox_client_id' => null]),
+        'no journal' => $storage->move($journalPath, $journalPath.'.saved'),
+        'tampered XML' => $storage->put($archivePath.'/document.xml', '<tampered/>'),
+        'other SHA-256' => config(['superpdp_emission.authorization.cii_sha256' => str_repeat('0', 64)]),
+        'other OAuth client' => $this->owner->company->superPdpConnection()->update(['oauth_client_id' => 'different-client']),
+        default => null,
+    };
+
+    $inspection = $this->get(route('invoices.show', $invoice))->assertOk()->assertSee($message)->viewData('emissionReadiness');
+    expect($inspection['groups'][$group]['passed'])->toBeFalse()
+        ->and($inspection['document_reference'])->toBeNull()->and($inspection['can_send'])->toBeFalse();
+    if ($group === 'authorization') {
+        expect($inspection['groups']['document']['passed'])->toBeTrue()->and($inspection['groups']['oauth']['passed'])->toBeTrue();
+    }
+    $this->post(route('invoices.request-electronic-emission', $invoice), ['_token' => $this->csrf, 'step' => 'reserve'])->assertStatus(422);
+    expect(ElectronicInvoice::count())->toBe(0)->and(ElectronicInvoiceAttempt::count())->toBe(0);
+})->with([
+    ['no approval', 'authorization', 'autorisation serveur absente'],
+    ['no journal', 'document', 'Aucun résultat CII enregistré'],
+    ['tampered XML', 'document', 'Le résultat CII est inaccessible, altéré ou incompatible'],
+    ['other archive', 'authorization', 'L’accord opérateur ne correspond pas'],
+    ['other SHA-256', 'authorization', 'L’accord opérateur ne correspond pas'],
+    ['other OAuth client', 'oauth', 'Une connexion sandbox correspondante'],
+]);
+
 it('does not fall back to a fresh preparation when the server reference is absent invalid or expired', function ($case) {
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
     $invoice = Invoice::sole();
@@ -668,7 +1014,7 @@ it('does not fall back to a fresh preparation when the server reference is absen
     expect(ElectronicInvoiceAttempt::count())->toBe(0);
 })->with(['absent', 'invalid', 'expired']);
 
-it('refuses confirmation when a proof expires or the server selects a different archive after reservation', function ($case) {
+it('refuses confirmation when evidence, approval or the preparation result changes after reservation', function ($case) {
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
     $invoice = Invoice::sole();
     [, $revalidated] = ($this->revalidated)($invoice, $case === 'expired proof' ? 'expiring directory' : 'valid');
@@ -676,6 +1022,10 @@ it('refuses confirmation when a proof expires or the server selects a different 
     $grant = session('emission_confirmation.'.$invoice->id);
     if ($case === 'expired proof') {
         $this->travel(2)->minutes();
+    } elseif ($case === 'missing journal') {
+        $result = app(CiiPreparationRegistry::class)->consult($this->owner, $invoice);
+        $journalPath = 'preparation-reservations/'.$result['reservation_id'].'.jsonl';
+        expect(Storage::disk('invoice_cii')->move($journalPath, $journalPath.'.saved'))->toBeTrue();
     } else {
         $archive = app(PreparedCiiArchive::class)->readValidated($this->owner, $invoice, $revalidated['reference']);
         $manifest = $archive['manifest'];
@@ -691,7 +1041,7 @@ it('refuses confirmation when a proof expires or the server selects a different 
     expect($attempt->status)->toBe('rejected')->and($attempt->error_code)->toBe('local_precondition_failed')
         ->and($attempt->transport_started_at)->toBeNull()
         ->and(ElectronicInvoice::sole()->document_reference)->toBe($revalidated['reference']);
-})->with(['expired proof', 'different reference']);
+})->with(['expired proof', 'different reference', 'missing journal']);
 
 it('rejects a modified frozen document locally after reservation before any SDK send', function () {
     $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
@@ -704,6 +1054,258 @@ it('rejects a modified frozen document locally after reservation before any SDK 
         'attempt_reference' => $grant['uuid'], 'confirmation_token' => $grant['token']])->assertStatus(303);
     expect(ElectronicInvoiceAttempt::sole()->status)->toBe('rejected')
         ->and(ElectronicInvoiceAttempt::sole()->error_code)->toBe('local_precondition_failed');
+});
+
+describe('local owner deposit authorization', function () {
+    beforeEach(function () {
+        config(['app.url' => 'http://127.0.0.1:8000', 'superpdp_emission.http_sandbox_owner_enabled' => true]);
+        URL::forceRootUrl(config('app.url'));
+        $migration = require database_path('migrations/2026_11_23_000001_create_sandbox_invoice_emission_controls.php');
+        $migration->up();
+        $this->post(route('invoices.store'), $this->body)->assertSessionHasNoErrors();
+        $this->invoice = Invoice::sole();
+        $this->artifact = ($this->validated)($this->invoice, ($this->webCiiProof)($this->invoice));
+        config(['superpdp_emission.sandbox_enabled' => false, 'superpdp_emission.sandbox_client_id' => null, 'superpdp_emission.authorization' => null]);
+        $this->sendAction = fn (string $step, array $body = []) => $this->post(route('invoices.request-electronic-emission', $this->invoice),
+            $body + ['_token' => $this->csrf, 'step' => $step]);
+        $this->consent = ['authorize_deposit' => '1', 'document_reference' => $this->artifact['reference'], 'cii_sha256' => $this->artifact['cii_sha256']];
+        $this->grant = fn () => json_decode(DB::table('sandbox_invoice_emission_controls')->where('invoice_id', $this->invoice->id)->value('approval') ?? 'null', true);
+        $this->confirmBody = fn (array $session) => ['confirm_emission' => '1', 'attempt_reference' => $session['uuid'], 'confirmation_token' => $session['token']];
+    });
+
+    it('qualifies the server document then authorizes, reserves and confirms once with a mocked SDK', function () {
+        $before = $this->invoice->getRawOriginal();
+        $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Autoriser le dépôt sandbox')->assertDontSee('Envoyer électroniquement');
+        expect(($this->grant)())->toBeNull();
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303)->assertSessionHasNoErrors();
+        $approval = ($this->grant)();
+        expect($approval)->toMatchArray(['user_id' => 3, 'company_id' => 3, 'invoice_id' => $this->invoice->id,
+            'connection_id' => 1, 'provider_company_id' => 18172, 'oauth_client_id' => 'isolated-client',
+            'document_reference' => $this->artifact['reference'], 'cii_sha256' => $this->artifact['cii_sha256']]);
+        expect($approval['expires_at'] - $approval['approved_at'])->toBe(900)->and(ElectronicInvoiceAttempt::count())->toBe(0);
+        ($this->sendAction)('reserve')->assertStatus(303)->assertSessionHasNoErrors();
+        $session = session('emission_confirmation.'.$this->invoice->id);
+        $attempt = ElectronicInvoiceAttempt::sole();
+        $this->sdk->assertNothingSent();
+        $xml = app(PreparedCiiArchive::class)->readValidated($this->owner, $this->invoice, $this->artifact['reference'])['xml'];
+        $this->sdk->addResponses([CreateInvoiceRequest::class => function ($pending) use ($attempt, $xml) {
+            expect($pending->body()->all())->toBe($xml)->and($pending->query()->get('external_id'))->toBe($attempt->reference)
+                ->and(DB::transactionLevel())->toBe(0)->and($attempt->fresh()->transport_started_at)->not->toBeNull();
+
+            return MockResponse::make([], 503);
+        }]);
+        ($this->sendAction)('confirm', ($this->confirmBody)($session))->assertStatus(303);
+        $this->expectedSdkCalls = 1;
+        $this->travel(1)->minutes();
+        ($this->sendAction)('confirm', ($this->confirmBody)($session))->assertStatus(303);
+        expect($attempt->fresh()->status)->toBe('unknown')->and(ElectronicInvoiceAttempt::count())->toBe(1)
+            ->and($this->invoice->fresh()->getRawOriginal())->toBe($before);
+        $this->get(route('invoices.show', $this->invoice))->assertOk()->assertDontSee('Autoriser le dépôt sandbox');
+    });
+
+    it('revokes before any SDK call and allows a fresh owner grant only on the original unclaimed attempt', function () {
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303);
+        ($this->sendAction)('reserve')->assertStatus(303);
+        $first = session('emission_confirmation.'.$this->invoice->id);
+        ($this->sendAction)('revoke')->assertStatus(303);
+        expect(($this->grant)())->toBeNull();
+        $this->travel(1)->minutes();
+        ($this->sendAction)('confirm', ($this->confirmBody)($first))->assertForbidden();
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303);
+        ($this->sendAction)('reserve')->assertStatus(303);
+        $second = session('emission_confirmation.'.$this->invoice->id);
+        expect($second['uuid'])->toBe($first['uuid'])->and($second['token'])->not->toBe($first['token'])
+            ->and(ElectronicInvoiceAttempt::sole()->transport_started_at)->toBeNull();
+    });
+
+    it('requires a new explicit confirmation with the same unclaimed UUID after session loss', function (string $cause) {
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303)->assertSessionHasNoErrors();
+        ($this->sendAction)('reserve')->assertStatus(303)->assertSessionHasNoErrors();
+        $key = 'emission_confirmation.'.$this->invoice->id;
+        $old = session($key);
+        $attempt = ElectronicInvoiceAttempt::sole();
+        $oldHistory = $attempt->history;
+        if ($cause === 'logout') {
+            $this->post(route('logout'), ['_token' => $this->csrf])->assertRedirect('/');
+        } else {
+            // A session store can return empty data for the old cookie after expiry.
+            session()->flush();
+            session()->regenerateToken();
+        }
+        $this->actingAs($this->owner);
+        $this->csrf = session()->token();
+        expect(session($key))->toBeNull();
+        ($this->sendAction)('confirm', ($this->confirmBody)($old))->assertForbidden();
+        expect($attempt->fresh()->history)->toBe($oldHistory);
+        $this->sdk->assertNothingSent();
+
+        $this->travel(1)->minutes();
+        $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Envoyer électroniquement');
+        ($this->sendAction)('reserve')->assertStatus(303)->assertSessionHasNoErrors();
+        $fresh = session($key);
+        expect($fresh['uuid'])->toBe($old['uuid'])->and($fresh['token'])->not->toBe($old['token']);
+        ($this->sendAction)('confirm', ($this->confirmBody)($old))->assertForbidden();
+        expect($attempt->fresh()->transport_started_at)->toBeNull();
+        $this->sdk->assertNothingSent();
+
+        $this->sdk->addResponses([CreateInvoiceRequest::class => MockResponse::make([
+            'id' => 987, 'company_id' => 18172, 'direction' => 'out',
+            'external_id' => $fresh['uuid'], 'created_at' => now()->toIso8601String(),
+        ])]);
+        ($this->sendAction)('confirm', ($this->confirmBody)($fresh))->assertStatus(303);
+        $this->expectedSdkCalls = 1;
+        expect($attempt->fresh()->status)->toBe('accepted')->and(ElectronicInvoiceAttempt::count())->toBe(1);
+    })->with(['logout', 'expired session']);
+
+    it('cannot renew or reuse a confirmation after reconnecting once transport has been claimed', function (string $state) {
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303)->assertSessionHasNoErrors();
+        ($this->sendAction)('reserve')->assertStatus(303)->assertSessionHasNoErrors();
+        $key = 'emission_confirmation.'.$this->invoice->id;
+        $old = session($key);
+        $attempt = ElectronicInvoiceAttempt::sole();
+        if ($state === 'pending') {
+            $attempt->update(['transport_started_at' => now(), 'claim_token' => (string) \Illuminate\Support\Str::uuid()]);
+        } else {
+            $this->sdk->addResponses([CreateInvoiceRequest::class => MockResponse::make([], 503)]);
+            ($this->sendAction)('confirm', ($this->confirmBody)($old))->assertStatus(303);
+            $this->expectedSdkCalls = 1;
+        }
+        $this->post(route('logout'), ['_token' => $this->csrf])->assertRedirect('/');
+        $this->actingAs($this->owner);
+        $this->csrf = session()->token();
+        $this->travel(1)->minutes();
+        ($this->sendAction)('reserve')->assertUnprocessable();
+        ($this->sendAction)('confirm', ($this->confirmBody)($old))->assertForbidden();
+        expect(session($key))->toBeNull()->and($attempt->fresh()->status)->toBe($state)
+            ->and(ElectronicInvoiceAttempt::count())->toBe(1);
+    })->with(['pending', 'unknown']);
+
+    it('refuses missing consent, foreign users and changed archive selections', function ($case) {
+        if ($case === 'foreign user') {
+            $this->actingAs($this->buyer);
+        }
+        $body = match ($case) {
+            'no consent' => array_diff_key($this->consent, ['authorize_deposit' => true]),
+            'changed digest' => array_replace($this->consent, ['cii_sha256' => str_repeat('0', 64)]),
+            default => $this->consent,
+        };
+        $response = ($this->sendAction)('authorize', $body);
+        match ($case) {
+            'foreign user' => $response->assertForbidden(),
+            'no consent' => $response->assertSessionHasErrors('authorize_deposit'),
+            default => $response->assertStatus(303)->assertSessionHas('emission_request_messages', ['Le CII a changé. Rechargez la facture avant de l’autoriser.']),
+        };
+        expect(($this->grant)())->toBeNull()->and(ElectronicInvoiceAttempt::count())->toBe(0);
+    })->with(['no consent', 'foreign user', 'changed digest']);
+
+    it('does not authorize outside the enabled local scope', function ($case) {
+        if ($case === 'disabled') {
+            config(['superpdp_emission.http_sandbox_owner_enabled' => false]);
+        } else {
+            URL::forceRootUrl('http://simpledevis.example:8000');
+        }
+        ($this->sendAction)('authorize', $this->consent)->assertForbidden();
+        expect(($this->grant)())->toBeNull()->and(ElectronicInvoiceAttempt::count())->toBe(0);
+    })->with(['disabled', 'foreign origin']);
+
+    it('offers proof renewal for expired local evidence without opening approval or deposit', function () {
+        $this->travel(16)->minutes();
+        $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Renouveler les preuves des parties')
+            ->assertDontSee('Autoriser le dépôt sandbox');
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303);
+        expect(($this->grant)())->toBeNull()->and(ElectronicInvoiceAttempt::count())->toBe(0);
+    });
+
+    it('checks expiry and the seller credential again under the dispatch lock', function ($case) {
+        if ($case === 'expiry') {
+            $oauthExpiry = now()->addMinutes(7);
+            $this->owner->company->superPdpConnection()->update(['access_token_expires_at' => $oauthExpiry]);
+        }
+        ($this->sendAction)('authorize', $this->consent)->assertStatus(303);
+        if ($case === 'expiry') {
+            expect(($this->grant)()['expires_at'])->toBe($oauthExpiry->subMinutes(5)->timestamp);
+        }
+        ($this->sendAction)('reserve')->assertStatus(303);
+        $session = session('emission_confirmation.'.$this->invoice->id);
+        if ($case === 'expiry') {
+            $this->travel(3)->minutes();
+        } else {
+            $this->owner->company->superPdpConnection()->update(['access_token' => 'ROTATED-SYNTHETIC']);
+        }
+        ($this->sendAction)('confirm', ($this->confirmBody)($session))->assertStatus(303);
+        expect(ElectronicInvoiceAttempt::sole()->status)->toBe('rejected')->and(ElectronicInvoiceAttempt::sole()->transport_started_at)->toBeNull();
+    })->with(['expiry', 'credential change']);
+
+    it('validates the identical archived bytes through a mocked validation endpoint', function (bool $mockAtTransport) {
+        $this->travel(16)->minutes();
+        config(['superpdp_preparation.web_enabled' => true, 'superpdp_preparation.live_enabled' => true,
+            'superpdp_preparation.web_owner_authorization' => true]);
+        $report = ($this->webCiiProof)($this->invoice);
+        unset($report['audit_reference']);
+        foreach (['seller_identity' => 'companies/me', 'seller_session' => 'oauth2_sessions/me',
+            'seller_directory' => 'directory_entries', 'buyer_destination' => 'directory_entries'] as $key => $path) {
+            $buyer = $key === 'buyer_destination';
+            $report['sdk_provenance'][$key] = ['method' => 'GET', 'endpoint' => SandboxEmissionAuthorization::API_URL.'/'.$path,
+                'http_status' => 200, 'connection_id' => $buyer ? 2 : 1, 'provider_company_id' => $buyer ? 18171 : 18172,
+                'credential_sha256' => hash('sha256', $buyer ? 'OFFLINE-ACCESS-4' : 'OFFLINE-ACCESS-3')] + $report['checks'][$key];
+        }
+        app(VerificationAuditStore::class)->storeSandboxParties($this->owner, $this->invoice, $report);
+        $xml = app(PreparedCiiArchive::class)->readValidated($this->owner, $this->invoice, $this->artifact['reference'])['xml'];
+        $files = Storage::disk('invoice_cii')->allFiles('v1/validated');
+        $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Revalider le CII archivé');
+        $validate = fn () => $this->post(route('invoices.revalidate-emission-cii', $this->invoice), ['_token' => $this->csrf, 'revalidate_cii' => '1']);
+        if ($mockAtTransport) {
+            // Test the positive provenance branch with the real SDK request pipeline and an entirely offline PSR response.
+            // The Guzzle stack below has only MockHandler, with one allowed response and no network fallback.
+            $mock = new MockHandler([function ($request) use ($xml) {
+                expect((string) $request->getUri())->toBe(SandboxEmissionAuthorization::API_URL.'/validation_reports')
+                    ->and($request->getMethod())->toBe('POST')->and((string) $request->getBody())->toContain($xml)
+                    ->and(DB::transactionLevel())->toBe(0);
+
+                return new \GuzzleHttp\Psr7\Response(200, ['Content-Type' => 'application/json'], json_encode(PreparedCiiFixture::report($xml), JSON_THROW_ON_ERROR));
+            }]);
+            $sender = new class($mock) extends GuzzleSender
+            {
+                public function __construct(private readonly MockHandler $mock)
+                {
+                    parent::__construct();
+                }
+
+                protected function defaultHandlerStack(): HandlerStack
+                {
+                    return HandlerStack::create($this->mock);
+                }
+            };
+            MockClient::destroyGlobal();
+            Config::setSenderResolver(fn () => $sender);
+            Config::allowStrayRequests();
+            try {
+                $validate()->assertStatus(303)->assertSessionHas('emission_request_messages', ['La validation du CII archivé est à jour. Le document et son empreinte sont identiques.']);
+                $validate()->assertStatus(303)->assertSessionHas('emission_request_messages', ['La validation du CII archivé est à jour. Le document et son empreinte sont identiques.']);
+            } finally {
+                Config::preventStrayRequests();
+            }
+            expect($mock->count())->toBe(0);
+            $reference = DB::table('sandbox_invoice_emission_controls')->value('revalidation_reference');
+            $newArchive = app(PreparedCiiArchive::class)->readValidated($this->owner, $this->invoice, $reference);
+            expect($newArchive['xml'])->toBe($xml)->and($newArchive['manifest']['cii_sha256'])->toBe($this->artifact['cii_sha256'])
+                ->and($newArchive['manifest']['revalidated_from'])->toBe($this->artifact['reference'])
+                ->and(ElectronicInvoiceAttempt::count())->toBe(0);
+            $this->get(route('invoices.show', $this->invoice))->assertOk()->assertSee('Autoriser le dépôt sandbox')->assertSee($reference);
+
+            return;
+        }
+        $this->sdk->addResponses([CreateValidationReportRequest::class => function ($pending) use ($xml) {
+            expect($pending->getUrl())->toBe(SandboxEmissionAuthorization::API_URL.'/validation_reports')
+                ->and($pending->body()->all()[0]->value)->toBe($xml)->and(DB::transactionLevel())->toBe(0);
+
+            return MockResponse::make(PreparedCiiFixture::report($xml));
+        }]);
+        $validate()->assertStatus(303)->assertSessionHas('emission_request_messages', ['La revalidation du CII archivé n’a pas abouti. Vérifiez les preuves et l’état de l’envoi.']);
+        $this->expectedSdkCalls = 1;
+        expect(Storage::disk('invoice_cii')->allFiles('v1/validated'))->toBe($files)
+            ->and(DB::table('sandbox_invoice_emission_controls')->count())->toBe(0)->and(ElectronicInvoiceAttempt::count())->toBe(0);
+    })->with(['SDK marks the response as simulated' => [false], 'offline PSR transport' => [true]]);
 });
 
 it('generates short unique sandbox references for the replacement totals without rewriting frozen history', function () {

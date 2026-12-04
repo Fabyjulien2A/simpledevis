@@ -92,31 +92,63 @@
                 <div class="rounded-3xl border border-amber-200 bg-amber-50 p-6">
                     <h4 class="text-lg font-semibold text-amber-900">Facture en brouillon</h4>
                     <p class="mt-2 text-sm text-amber-800">Vérifiez les informations avant de valider. Cette opération attribuera un numéro définitif et empêchera toute modification.</p>
+                    @if($invoice->quote_id && $invoice->french_business_process_type === null)
+                        <p class="mt-2 text-sm text-amber-800">
+                            Le devis a été repris dans ce brouillon. Choisissez biens, services ou les deux avant de valider la facture.
+                        </p>
+                    @endif
                     <div class="mt-4 flex flex-wrap gap-3">
                         @if($sandboxDraftPreviewAvailable ?? false)
                             <a href="{{ route('invoices.sandbox-electronic-preview', $invoice) }}" class="rounded-xl border border-indigo-200 bg-white px-5 py-3 text-sm font-semibold text-indigo-700">Aperçu électronique (test)</a>
                         @endif
-                        <a href="{{ route('invoices.edit', $invoice) }}" class="rounded-xl border border-amber-200 bg-white px-5 py-3 text-sm font-semibold text-gray-800">Modifier le brouillon</a>
-                        <form method="POST" action="{{ route('invoices.finalize', $invoice) }}" onsubmit="return confirm('Valider définitivement cette facture ? Cette action est irréversible.')">
-                            @csrf
-                            <button type="submit" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white">Valider définitivement</button>
-                        </form>
+                        @if($invoice->quote_id && $invoice->french_business_process_type === null)
+                            <a href="{{ route('invoices.edit', $invoice) }}#french_business_process_type" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white">Choisir le type d’opération</a>
+                        @else
+                            <a href="{{ route('invoices.edit', $invoice) }}" class="rounded-xl border border-amber-200 bg-white px-5 py-3 text-sm font-semibold text-gray-800">Modifier le brouillon</a>
+                            @if($invoice->billing_mode !== \App\Models\Invoice::BILLING_AUTOMATIC
+                                || ($finalizationSummary['billingDecision'] ?? null) === 'electronic'
+                                || (($finalizationSummary['billingDecision'] ?? null) === 'classic' && $invoice->emission_profile === null))
+                            <form method="POST" action="{{ route('invoices.finalize', $invoice) }}" onsubmit="return confirm('Valider définitivement cette facture ? Cette action est irréversible.')">
+                                @csrf
+                                <button type="submit" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white">Valider définitivement</button>
+                            </form>
+                            @endif
+                        @endif
                     </div>
                 </div>
             @else
                 <div class="rounded-3xl border bg-white p-6 shadow-lg">
                     <div class="flex flex-wrap items-center justify-between gap-4">
                         <div>
+                            @if($invoice->billing_mode !== null)
+                                <h4 class="text-lg font-semibold text-gray-900">{{ $invoice->emission_profile ? 'Facturation électronique B2B France' : 'Facture PDF classique' }}</h4>
+                                @if($invoice->emission_profile)
+                                    <p class="mt-1 text-sm text-gray-500">La facture est validée dans SimpleDevis. La préparation du document et son envoi se font séparément.</p>
+                                @endif
+                            @else
                             <h4 class="text-lg font-semibold text-gray-900">Facturation électronique</h4>
                             <p class="mt-1 text-sm text-gray-500">Le XML interne SimpleDevis est distinct du CII électronique et ne prouve pas l’aptitude à l’envoi.</p>
                             <p class="mt-1 text-sm text-gray-500">{{ $invoice->is_electronic ? $invoice->pdp_status_label : 'Aucun XML généré' }}</p>
                             @if($invoice->xml_generated_at)
                                 <p class="mt-1 text-sm text-gray-500">XML généré le {{ $invoice->xml_generated_at->format('d/m/Y à H:i') }}</p>
                             @endif
+                            @endif
                         </div>
                         <div class="flex flex-wrap gap-3">
-                            <a href="{{ route('invoices.electronic-preparation', $invoice) }}" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white">Préparer l’envoi électronique</a>
-                            <a href="{{ route('invoices.xml', $invoice) }}" class="rounded-xl bg-indigo-50 px-5 py-3 text-sm font-semibold text-indigo-700">{{ $invoice->is_electronic ? 'Télécharger le XML interne' : 'Générer le XML interne' }}</a>
+                            @if($invoice->billing_mode === null || $invoice->emission_profile)
+                                <a href="{{ route('invoices.electronic-preparation', $invoice) }}" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white">{{ $invoice->billing_mode === null ? 'Préparer l’envoi électronique' : 'Préparer le document électronique' }}</a>
+                            @endif
+                            @if(!app()->environment('sandbox') && !\App\Services\SuperPdp\SandboxInvoiceProfile::is($invoice))
+                                <a href="{{ route('invoices.reporting-assessment', $invoice) }}" class="rounded-xl bg-indigo-50 px-5 py-3 text-sm font-semibold text-indigo-700">Évaluer l’e-reporting</a>
+                            @endif
+                            @if($invoice->billing_mode === null && $invoice->is_electronic)
+                                <a href="{{ route('invoices.xml', $invoice) }}" class="rounded-xl bg-indigo-50 px-5 py-3 text-sm font-semibold text-indigo-700">Télécharger le XML interne</a>
+                            @elseif($invoice->billing_mode === null)
+                                <form method="POST" action="{{ route('invoices.xml', $invoice) }}">
+                                    @csrf
+                                    <button type="submit" class="rounded-xl bg-indigo-50 px-5 py-3 text-sm font-semibold text-indigo-700">Générer le XML interne</button>
+                                </form>
+                            @endif
                         </div>
                     </div>
                 </div>
@@ -127,6 +159,9 @@
             @endif
             @if($emissionReadiness)
                 @include('invoices.partials.electronic-emission')
+            @endif
+            @if($outgoingStatus ?? null)
+                @include('invoices.partials.outgoing-status')
             @endif
 
             {{-- Avoir total : uniquement pour une facture définitive --}}

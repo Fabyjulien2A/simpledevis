@@ -1,6 +1,11 @@
 @php
     $isCreation = !isset($invoice);
-    $usesDecimalFields = $isCreation || $invoice->calculation_version === 'decimal-v1';
+    $automaticBilling = $isCreation || ($invoice->billing_mode ?? null) !== null;
+    $reviewsQuotedLines = !$isCreation && $invoice->quote_id && $invoice->calculation_version === null
+        && $invoice->billing_mode === \App\Models\Invoice::BILLING_AUTOMATIC;
+    $usesDecimalFields = $isCreation || $invoice->calculation_version === 'decimal-v1' || $reviewsQuotedLines;
+    $sandboxAvailable = \App\Services\SuperPdp\SandboxInvoiceProfile::available();
+    $savedProfile = old('emission_profile', $invoice->emission_profile ?? '');
     $items = old('items');
 
     if (!$items && isset($invoice)) {
@@ -53,21 +58,21 @@
         </div>
     @endif
 
-    <div>
-        <label for="emission_profile" class="block text-sm font-medium text-gray-700 mb-2">Préparation de la facturation électronique</label>
-        <select id="emission_profile" name="emission_profile" class="w-full rounded-lg border-gray-300">
-            <option value="">Sans qualification électronique</option>
-            @if(\App\Services\SuperPdp\SandboxInvoiceProfile::available())
-                <option data-sandbox-profile value="{{ \App\Services\SuperPdp\SandboxInvoiceProfile::PROFILE }}" @selected(old('emission_profile', $invoice->emission_profile ?? '') === \App\Services\SuperPdp\SandboxInvoiceProfile::PROFILE)>Sandbox SUPER PDP</option>
-            @endif
-            <option value="fr_b2b_380_eur" @selected(old('emission_profile', $invoice->emission_profile ?? '') === 'fr_b2b_380_eur')>Facture ordinaire B2B France — type 380 — EUR</option>
-        </select>
-        @if(\App\Services\SuperPdp\SandboxInvoiceProfile::available())
-            <p class="mt-2 font-semibold text-amber-900">Sandbox SUPER PDP : Facture de test — sans valeur fiscale. Burger Queen → Tricatel uniquement. Choisissez votre client Tricatel de test sans SIRET ; les identités sandbox restent distinctes des identifiants légaux.</p>
-        @endif
-        <p class="mt-1 text-sm text-gray-600">Le profil France B2B exige des parties françaises, un client professionnel, les identités et adresses complètes, SIRET, régime de TVA, mentions françaises, échéance ou conditions de paiement et adresses de facturation BT-34/BT-49 à la finalisation. Aucun paiement ni avoir définitif. Aucun envoi n’est activé ; le routage reste à vérifier.</p>
-        @error('emission_profile') <p class="mt-1 text-sm text-red-600">{{ $message }}</p> @enderror
-    </div>
+    @if($automaticBilling)
+        <input type="hidden" name="billing_mode" value="{{ \App\Models\Invoice::BILLING_AUTOMATIC }}">
+    @endif
+    @if($sandboxAvailable)
+        <div>
+            <label for="emission_profile" class="mb-2 block text-sm font-medium text-gray-700">Facture de test</label>
+            <select id="emission_profile" name="emission_profile" class="w-full rounded-lg border-gray-300">
+                <option value="{{ $automaticBilling ? '' : $savedProfile }}">Facturation habituelle</option>
+                <option data-sandbox-profile value="{{ \App\Services\SuperPdp\SandboxInvoiceProfile::PROFILE }}" @selected($savedProfile === \App\Services\SuperPdp\SandboxInvoiceProfile::PROFILE)>Sandbox SUPER PDP</option>
+            </select>
+            <p class="mt-2 text-sm text-amber-900">Facture de test sans valeur fiscale. Burger Queen vers Tricatel uniquement.</p>
+        </div>
+    @elseif(!$automaticBilling && $savedProfile)
+        <input type="hidden" name="emission_profile" value="{{ $savedProfile }}">
+    @endif
 
     {{-- Client --}}
     <div>
@@ -129,24 +134,39 @@
 
     <div>
         <label for="french_business_process_type" class="block text-sm font-medium text-gray-700 mb-2">
-            Cadre français de facturation
+            Type d’opération
         </label>
         <select id="french_business_process_type" name="french_business_process_type"
                 aria-describedby="french_business_process_type_help" class="w-full rounded-lg border-gray-300">
-            <option value="" @selected((old('french_business_process_type', $invoice->french_business_process_type ?? '') ?? '') === '')>Non renseigné</option>
-            <option value="B1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'B1')>Biens — B1</option>
-            <option value="S1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'S1')>Services — S1</option>
-            <option value="M1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'M1')>Biens et services — M1</option>
+            <option value="" @selected((old('french_business_process_type', $invoice->french_business_process_type ?? '') ?? '') === '')>Choisir le type d’opération</option>
+            <option value="B1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'B1')>Vente de biens</option>
+            <option value="S1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'S1')>Prestation de services</option>
+            <option value="M1" @selected(old('french_business_process_type', $invoice->french_business_process_type ?? '') === 'M1')>Vente de biens et prestation de services</option>
         </select>
         <p id="french_business_process_type_help" class="mt-2 text-sm text-gray-500">
-            Choisissez le cadre correspondant à cette facture. Il n’est pas déduit des lignes ni de la TVA.
-            Vous pouvez laisser ce choix non renseigné sur un brouillon. Il doit être enregistré avant la validation définitive,
-            puis ne pourra plus être modifié. Ce choix ne constitue pas une validation réglementaire.
+            Ce choix est nécessaire pour valider la facture. Vous pouvez le renseigner plus tard sur un brouillon.
         </p>
         @error('french_business_process_type')
             <p class="mt-1 text-sm text-red-600">{{ $message }}</p>
         @enderror
     </div>
+
+    @include('invoices.partials.finalization-summary-loader')
+
+    @if($automaticBilling)
+        <div data-billing-pdf>
+            <label class="flex items-start gap-2 text-sm text-gray-700">
+                <input type="checkbox" name="billing_pdf" value="1" class="mt-0.5 rounded border-gray-300"
+                       @checked(old('billing_mode') ? old('billing_pdf') : (($invoice->billing_mode ?? null) === \App\Models\Invoice::BILLING_PDF))>
+                Créer une facture PDF classique pour cette opération
+            </label>
+        </div>
+    @endif
+
+    @if($reviewsQuotedLines)
+        <p class="text-sm text-amber-900">Les lignes du devis ont été reprises. Pour une facture électronique, vérifiez l’unité et le traitement de TVA de chaque ligne. Les montants seront recalculés à l’enregistrement.</p>
+    @endif
+
 
     {{-- Lignes facture --}}
     <div>
@@ -221,7 +241,7 @@
                             <label class="block text-sm font-medium text-gray-700 mb-1">
                                 TVA %
                             </label>
-                            @if($usesDecimalFields)
+                            @if($usesDecimalFields && !$reviewsQuotedLines)
                                 <select name="items[{{ $index }}][tva_rate]" class="w-full rounded-lg border-gray-300 invoice-tva">
                                     <option value="">Choisir un taux</option>
                                     @foreach(['20' => '20 %', '10' => '10 %', '5.5' => '5,5 %', '2.1' => '2,1 %', '0' => '0 % (hors TVA applicable)'] as $rate => $label)
@@ -252,7 +272,7 @@
                         <div class="mt-4 grid gap-4 md:grid-cols-2">
                             <div>
                                 <label class="mb-1 block text-sm font-medium">Unité de facturation</label>
-                                <select name="items[{{ $index }}][unit_code]" class="invoice-unit w-full rounded-lg border-gray-300" required>
+                                <select name="items[{{ $index }}][unit_code]" class="invoice-unit w-full rounded-lg border-gray-300" @required(!$reviewsQuotedLines)>
                                     <option value="">Choisir une unité</option>
                                     @foreach(['C62' => 'Unité', 'HUR' => 'Heure', 'MTR' => 'Mètre'] as $code => $label)
                                         <option value="{{ $code }}" @selected(($item['unit_code'] ?? '') === $code)>{{ $label }}</option>
@@ -261,7 +281,7 @@
                             </div>
                             <div>
                                 <label class="mb-1 block text-sm font-medium">Traitement fiscal</label>
-                                <select name="items[{{ $index }}][tax_treatment]" class="invoice-treatment w-full rounded-lg border-gray-300" required>
+                                <select name="items[{{ $index }}][tax_treatment]" class="invoice-treatment w-full rounded-lg border-gray-300" @required(!$reviewsQuotedLines)>
                                     <option value="">Choisir un traitement</option>
                                     @foreach(['taxable' => 'TVA applicable', 'franchise' => 'Franchise en base', 'exempt' => 'Autre exonération', 'zero_rated' => 'Taux zéro'] as $code => $label)
                                         <option value="{{ $code }}" @selected(($item['tax_treatment'] ?? '') === $code)>{{ $label }}</option>
@@ -342,8 +362,6 @@
             class="w-full rounded-lg border-gray-300">{{ old('notes', $invoice->notes ?? '') }}</textarea>
     </div>
 
-    
-@include('invoices.partials.finalization-summary-loader')
 
 {{-- Boutons --}}
 <div class="flex flex-wrap gap-3">
@@ -387,6 +405,7 @@
         const linesContainer = document.getElementById('invoice-lines');
         const addButton = document.getElementById('add-invoice-line');
         const usesDecimalFields = @json($usesDecimalFields);
+        const reviewsQuotedLines = @json((bool) $reviewsQuotedLines);
 
         function formatMoney(value) {
             return new Intl.NumberFormat('fr-FR', {
@@ -423,7 +442,7 @@
                 const quantity = parseFloat(line.querySelector('.invoice-quantity').value) || 0;
                 const price = parseFloat(line.querySelector('.invoice-price').value) || 0;
                 const tvaRate = parseFloat(line.querySelector('.invoice-tva').value) || 0;
-                if (usesDecimalFields && (!line.querySelector('.invoice-treatment').value
+                if (usesDecimalFields && !reviewsQuotedLines && (!line.querySelector('.invoice-treatment').value
                     || !line.querySelector('.invoice-unit').value
                     || !line.querySelector('.invoice-quantity').value
                     || !line.querySelector('.invoice-price').value
@@ -455,7 +474,9 @@
             if (changed) {
                 line.querySelector('.invoice-exemption-reason').value = '';
                 code.value = treatment === 'franchise' ? 'VATEX-FR-FRANCHISE' : '';
-                line.querySelector('.invoice-tva').value = treatment && treatment !== 'taxable' ? '0' : '';
+                if (!reviewsQuotedLines || treatment !== 'taxable') {
+                    line.querySelector('.invoice-tva').value = treatment && treatment !== 'taxable' ? '0' : '';
+                }
             }
         }
 

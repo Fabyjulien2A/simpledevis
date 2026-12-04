@@ -28,10 +28,16 @@ final class PreparedCiiFixture
                 $party.'/ram:Name' => $expected['name'],
                 $party.'/ram:GlobalID' => $expected['identifiers'][0]['value'],
                 $party.'/ram:SpecifiedLegalOrganization/ram:ID' => $expected['legal_registration_identifier']['value'],
-                $party.'/ram:SpecifiedTaxRegistration/ram:ID' => $expected['vat_identifier'],
                 $party.'/ram:URIUniversalCommunication/ram:URIID' => $expected['electronic_address']['value'],
                 $party.'/ram:URIUniversalCommunication/ram:URIID/@schemeID' => $expected['electronic_address']['scheme'],
             ];
+            if (isset($expected['vat_identifier'])) {
+                $values[$party.'/ram:SpecifiedTaxRegistration/ram:ID'] = $expected['vat_identifier'];
+            } else {
+                foreach ($x->query($party.'/ram:SpecifiedTaxRegistration') as $taxRegistration) {
+                    $taxRegistration->parentNode->removeChild($taxRegistration);
+                }
+            }
             foreach (['address_line1' => 'LineOne', 'post_code' => 'PostcodeCode', 'city' => 'CityName', 'country_code' => 'CountryID'] as $field => $node) {
                 $values[$party.'/ram:PostalTradeAddress/ram:'.$node] = $expected['postal_address'][$field];
             }

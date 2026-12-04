@@ -1,6 +1,6 @@
 <x-app-layout>
     <x-slot name="header">
-        <h2 class="text-xl font-semibold">Modifier le devis</h2>
+        <h2 class="text-xl font-semibold">Modifier le statut du devis</h2>
     </x-slot>
 
     <div class="p-6 max-w-xl mx-auto">

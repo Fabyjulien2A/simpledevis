@@ -2,6 +2,8 @@
 
 namespace App\Services\SuperPdp;
 
+use App\Models\Invoice;
+use App\Models\Company;
 use App\Models\SuperPdpConnection;
 use App\Services\SuperPdp\Emission\SandboxEmissionAuthorization;
 use RuntimeException;
@@ -9,6 +11,67 @@ use RuntimeException;
 /** Shared local guards. No connector, HTTP, token refresh, archive or configuration mutation. */
 final class CiiPreparationGuards
 {
+    public function productionContext(Invoice $invoice): bool
+    {
+        return ! app()->environment('sandbox') && ! SandboxInvoiceProfile::is($invoice)
+            && config('services.superpdp.environment') === 'production'
+            && config('superpdp_preparation.production_web_enabled') === true;
+    }
+
+    public function productionConnection(Invoice $invoice, bool $consultation = false, bool $requirePreparation = true): SuperPdpConnection
+    {
+        if (app()->environment('sandbox') || SandboxInvoiceProfile::is($invoice)
+            || config('services.superpdp.environment') !== 'production'
+            || ($requirePreparation && ! $this->productionContext($invoice))
+            || config('services.superpdp.api_url') !== SandboxEmissionAuthorization::API_URL) {
+            throw new RuntimeException('La préparation CII française est désactivée.');
+        }
+        $company = Company::on($invoice->getConnectionName())->where('user_id', $invoice->user_id)->sole();
+        if (! in_array($invoice->getRawOriginal('company_id'), [null, $company->id], true)) {
+            throw new RuntimeException('La facture appartient à un autre périmètre.');
+        }
+        $connection = $company->superPdpConnection()->sole();
+        $connection->assertOAuthContext('production', (string) config('services.superpdp.client_id'), SandboxEmissionAuthorization::API_URL);
+        if ($connection->superpdp_company_id <= 0 || (! $consultation && (! $connection->isConnected()
+            || ! $connection->access_token || $connection->tokenIsExpired()))) {
+            throw new RuntimeException('La connexion SUPER PDP doit être active pour préparer le document.');
+        }
+
+        return $connection;
+    }
+
+    public function usesOwnerAuthorization(Invoice $invoice): bool
+    {
+        return app()->environment('sandbox') && config('superpdp_preparation.web_owner_authorization') === true
+            && SandboxInvoiceProfile::is($invoice);
+    }
+
+    public function ownerWebActivation(): string
+    {
+        SandboxInvoiceProfile::assertRuntime();
+        if (config('app.url') !== 'http://127.0.0.1:8000'
+            || config('superpdp_preparation.web_owner_authorization') !== true
+            || config('superpdp_preparation.live_enabled') !== true) {
+            throw new RuntimeException('La préparation CII depuis ce compte est fermée dans le sandbox local.');
+        }
+        $this->webActivation();
+
+        return $this->configuration();
+    }
+
+    public function consultationClient(Invoice $invoice): string
+    {
+        if (SandboxInvoiceProfile::is($invoice)) {
+            SandboxInvoiceProfile::assertRuntime();
+            $client = config('services.superpdp.client_id');
+            if (is_string($client) && $client !== '') {
+                return $client;
+            }
+        }
+
+        return $this->configuration();
+    }
+
     public function webActivation(): void
     {
         if (config('superpdp_preparation.web_enabled') !== true

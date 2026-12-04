@@ -15,12 +15,13 @@ use SimpleDevis\Tools\SuperPdp\CiiProbeInput;
 use SimpleDevis\Tools\SuperPdp\CiiProbeProfile;
 use SimpleDevis\Tools\SuperPdp\CiiProbeStorage;
 use Tests\Support\CapturedSandboxCii;
+use Tests\Support\StandaloneDiagnosticTestCase;
 
 require_once dirname(__DIR__, 3).'/tools/support/SuperPdpCiiDiagnostic.php';
 
+uses(StandaloneDiagnosticTestCase::class);
+
 beforeEach(function () {
-    $this->previousApplication = Facade::getFacadeApplication();
-    Facade::setFacadeApplication(null);
     Config::allowStrayRequests(); // All SDK sends end at an in-memory Guzzle MockHandler.
     $this->directory = sys_get_temp_dir().'/sd-cii-unit-'.bin2hex(random_bytes(8));
     mkdir($this->directory, 0700);
@@ -37,7 +38,10 @@ beforeEach(function () {
 
 afterEach(function () {
     Config::allowStrayRequests();
-    Facade::setFacadeApplication($this->previousApplication);
+    if (! isset($this->directory) || ! is_dir($this->directory)) {
+        return;
+    }
+
     // Delete only files/directories below the unique temporary root of this test.
     foreach (glob($this->directory.'/*') as $path) {
         if (is_dir($path)) {

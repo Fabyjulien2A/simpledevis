@@ -44,7 +44,7 @@ it('leaves a new draft unspecified without inferring from company or line metada
         ->and($this->invoice->document_status)->toBe('draft')->and($this->invoice->invoice_number)->toBeNull();
     $this->assertDatabaseCount('invoice_counters', 0);
     $this->get(route('invoices.create'))->assertOk()->assertSee('value="" selected', false)
-        ->assertSee('Biens — B1')->assertSee('Services — S1')->assertSee('Biens et services — M1');
+        ->assertSee('Vente de biens')->assertSee('Prestation de services')->assertSee('Vente de biens et prestation de services');
 });
 
 it('creates a draft or a directly issued invoice with each explicit code', function (string $code, string $action) {

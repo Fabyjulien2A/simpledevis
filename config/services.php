@@ -45,6 +45,7 @@ return [
         'model' => User::class,
         'key' => env('STRIPE_KEY'),
         'secret' => env('STRIPE_SECRET'),
+        'pro_price_id' => env('STRIPE_PRICE_PRO'),
 
         'webhook' => [
             'secret' => env('STRIPE_WEBHOOK_SECRET'),
@@ -60,6 +61,8 @@ return [
 
     'superpdp' => [
         'environment' => env('SUPERPDP_ENVIRONMENT'),
+        'reception_schedule_enabled' => env('SUPERPDP_RECEPTION_SCHEDULE_ENABLED', false) === true,
+        'reception_schedule_max_pages' => (int) env('SUPERPDP_RECEPTION_SCHEDULE_MAX_PAGES', 1),
         // Opt-in binding to the local Burger Queen company ID; never active in production.
         'sandbox_identity' => [
             'company_id' => env('SUPERPDP_SANDBOX_COMPANY_ID'),

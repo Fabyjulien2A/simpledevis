@@ -156,6 +156,7 @@
                     @if (!$quote->invoice)
                         <form action="{{ route('quotes.convertToInvoice', $quote) }}" method="POST">
                             @csrf
+                            <input type="hidden" name="billing_mode" value="{{ \App\Models\Invoice::BILLING_AUTOMATIC }}">
                             <button type="submit"
                                     class="inline-block rounded bg-red-600 px-4 py-2 text-white shadow border border-red-800 hover:bg-red-700">
                                 Transformer en facture

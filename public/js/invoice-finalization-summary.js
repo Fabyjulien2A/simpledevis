@@ -1,22 +1,16 @@
 document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('[data-electronic-summary]').forEach((panel) => {
         const form = panel.closest('form');
-        const profile = form?.querySelector('[name="emission_profile"]');
-        if (!profile) return;
+        if (!form) return;
         const content = panel.querySelector('[data-summary-content]');
-        const electronicOption = profile.querySelector('option[value="fr_b2b_380_eur"]');
-        const sandboxOption = profile.querySelector('[data-sandbox-profile]');
-        const availability = (compatible, message) => {
-            if (sandboxOption && profile.value === sandboxOption.value) {
-                if (electronicOption) electronicOption.disabled = false;
-                profile.setCustomValidity('');
-                return;
-            }
-            // Preserve an existing selection until the user explicitly changes it:
-            // never silently turn an electronic invoice into an ordinary PDF.
-            if (electronicOption) electronicOption.disabled = !compatible && profile.value !== 'fr_b2b_380_eur';
-            profile.setCustomValidity(profile.value === 'fr_b2b_380_eur' && !compatible ? message : '');
+        const pdfChoice = form.querySelector('[data-billing-pdf]');
+        const updatePdfChoice = (decision) => {
+            if (!pdfChoice) return;
+            const checkbox = pdfChoice.querySelector('input');
+            pdfChoice.hidden = !decision || (!checkbox.checked && !['information', 'unsupported', 'unavailable'].includes(decision));
+            checkbox.disabled = pdfChoice.hidden;
         };
+        if (pdfChoice && !pdfChoice.querySelector('input').checked) updatePdfChoice(null);
         let timer;
         let pending;
         let openGroups = new Set();
@@ -31,7 +25,6 @@ document.addEventListener('DOMContentLoaded', () => {
             rememberOpenGroups();
             pending?.abort();
             panel.hidden = false;
-            availability(false, 'Vérification du profil électronique en cours.');
             const request = new AbortController();
             pending = request;
             content.textContent = 'Actualisation du récapitulatif…';
@@ -53,8 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const html = await response.text();
                 if (!request.signal.aborted) {
                     content.innerHTML = html;
-                    const compatible = content.querySelector('[data-profile-compatible]')?.dataset.profileCompatible === 'true';
-                    availability(compatible, 'Ce profil électronique est incompatible. Corrigez les informations ou choisissez Sans qualification électronique pour une facture PDF classique.');
+                    updatePdfChoice(content.querySelector('[data-billing-decision]')?.dataset.billingDecision);
                     content.querySelectorAll('details[data-summary-group]').forEach(section => {
                         section.open = openGroups.has(section.dataset.summaryGroup);
                     });
@@ -62,7 +54,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } catch (error) {
                 if (!request.signal.aborted && error.name !== 'AbortError') {
                     content.textContent = `Récapitulatif indisponible. ${error.message} Vérifiez les informations saisies puis actualisez. Cet aperçu ne valide pas la facture ; les contrôles serveur restent appliqués à la finalisation.`;
-                    availability(false, 'Le profil électronique ne peut pas être vérifié. Actualisez ou choisissez Sans qualification électronique pour une facture PDF classique.');
+                    updatePdfChoice('unavailable');
                 }
             }
         };
@@ -71,7 +63,6 @@ document.addEventListener('DOMContentLoaded', () => {
             pending?.abort();
             clearTimeout(timer);
             panel.hidden = false;
-            availability(false, 'Vérification du profil électronique en cours.');
             content.textContent = 'Actualisation du récapitulatif…';
             timer = setTimeout(refresh, 400);
         };

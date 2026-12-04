@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Brick\Math\BigInteger;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -81,23 +82,20 @@ class Quote extends Model
      */
     public static function generateQuoteNumber(): string
     {
-        $year = now()->year;
+        $prefix = 'DEV-'.now()->year.'-';
+        $numbers = self::query()->where('quote_number', 'like', $prefix.'%')
+            ->orderByRaw('LENGTH(quote_number) DESC')
+            ->orderByDesc('quote_number')
+            ->cursor(['quote_number']);
 
-        $lastQuote = self::whereYear('created_at', $year)
-            ->whereNotNull('quote_number')
-            ->orderByDesc('id')
-            ->first();
-
-        if (
-            $lastQuote &&
-            preg_match('/DEV-' . $year . '-(\d{4})/', $lastQuote->quote_number, $matches)
-        ) {
-            $lastNumber = (int) $matches[1];
-            $nextNumber = $lastNumber + 1;
-        } else {
-            $nextNumber = 1;
+        foreach ($numbers as $quote) {
+            $suffix = substr($quote->quote_number, strlen($prefix));
+            if (str_starts_with($quote->quote_number, $prefix)
+                && preg_match('/\A(?:[0-9]{4}|[1-9][0-9]{4,})\z/', $suffix)) {
+                return $prefix.str_pad((string) BigInteger::of($suffix)->plus(1), 4, '0', STR_PAD_LEFT);
+            }
         }
 
-        return 'DEV-' . $year . '-' . str_pad($nextNumber, 4, '0', STR_PAD_LEFT);
+        return $prefix.'0001';
     }
 }

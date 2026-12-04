@@ -59,12 +59,10 @@ class DashboardController extends Controller
         // Encaissements nets après remboursements.
         $amountCollected -= $totalRefunded;
 
-        /*
-         * Le reste à encaisser peut être calculé par un attribut
-         * du modèle Invoice. On conserve donc la collection.
-         */
         $amountToCollect = Invoice::where('user_id', $userId)
-            ->get()
+            ->withSum('payments', 'amount')
+            ->withSum(['creditNotes as issued_credits_sum' => fn ($query) => $query->where('status', 'issued')], 'total_ttc')
+            ->lazyById(200)
             ->sum(function (Invoice $invoice) {
                 return (float) $invoice->remaining_amount;
             });
@@ -167,13 +165,8 @@ class DashboardController extends Controller
                 'company_id',
                 $company->id
             )
-                ->get()
-                ->sum(function (SupplierInvoice $invoice) {
-                    return (float) (
-                        $invoice->remaining_amount
-                        ?? $invoice->total_ttc
-                    );
-                });
+                ->selectRaw('COALESCE(SUM(COALESCE(remaining_amount, total_ttc)), 0) AS remaining')
+                ->value('remaining');
 
             /*
              * Factures fournisseurs dont l’échéance est dépassée

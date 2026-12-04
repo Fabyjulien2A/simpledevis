@@ -34,7 +34,7 @@ class CompanySettingController extends Controller
 
         $data = $request->validate([
             // Informations générales
-            'company_name' => ['nullable', 'string'],
+            'company_name' => ['sometimes', 'required', 'string', 'max:255'],
             'email' => ['nullable', 'email'],
             'phone' => ['nullable', 'string'],
             'address' => ['nullable', 'string'],
@@ -64,6 +64,8 @@ class CompanySettingController extends Controller
             // Logo
             'logo' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
         ], [
+            'company_name.required' => 'Renseignez le nom de votre entreprise.',
+            'company_name.max' => 'Le nom de l’entreprise ne doit pas dépasser 255 caractères.',
             'invoice_recovery_indemnity_text.string' => 'La mention PMT doit être un texte ou être laissée vide.',
             'invoice_recovery_indemnity_text.max' => 'La mention PMT ne doit pas dépasser 2 000 caractères.',
             'invoice_late_payment_penalties_text.string' => 'La mention PMD doit être un texte ou être laissée vide.',
@@ -88,6 +90,8 @@ class CompanySettingController extends Controller
             $company = $user->company()->lockForUpdate()->first();
             if ($company !== null) {
                 abort_unless($company->user_id === $user->id, 403);
+            } elseif (! array_key_exists('company_name', $data)) {
+                throw ValidationException::withMessages(['company_name' => 'Renseignez le nom de votre entreprise.']);
             }
             if (array_key_exists('billing_electronic_address', $data) || array_key_exists('siret', $data)) {
                 $data['billing_electronic_address'] = CompanyDeclaredBillingAddress::validate(

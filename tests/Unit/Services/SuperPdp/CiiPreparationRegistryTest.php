@@ -23,16 +23,16 @@ use Illuminate\Support\Facades\Storage;
 use Saloon\Config;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\Process\Process;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\Support\ReadOnlyDraftPreviewDatabase;
 use Tests\Support\SuperPdpPayloadFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     Config::setSenderResolver(static fn () => throw new LogicException('Network forbidden'));
     Carbon::setTestNow('2026-11-14 12:00:00');
     Storage::fake('invoice_cii');

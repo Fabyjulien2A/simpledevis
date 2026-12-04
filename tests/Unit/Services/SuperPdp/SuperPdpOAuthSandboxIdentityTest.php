@@ -33,8 +33,8 @@ beforeEach(function () {
         'services.superpdp.client_id' => 'unit-client',
         'services.superpdp.client_secret' => 'unit-secret',
         'services.superpdp.authorize_url' => 'https://provider.invalid/oauth2/authorize',
-        'services.superpdp.token_url' => 'https://provider.invalid/oauth2/token',
-        'services.superpdp.api_url' => 'https://provider.invalid/v1.beta',
+        'services.superpdp.token_url' => 'https://api.superpdp.tech/oauth2/token',
+        'services.superpdp.api_url' => 'https://api.superpdp.tech/v1.beta',
         'services.superpdp.redirect_uri' => 'http://127.0.0.1:8000/facturation-electronique/callback',
         'services.superpdp.sandbox_identity' => ['company_id' => '3', 'number_scheme' => 'sandbox', 'number' => '000000002'],
     ]);
@@ -54,12 +54,12 @@ beforeEach(function () {
     $this->fake = function (array $remote = [], ?Closure $duringToken = null) {
         ($this->resetHttp)();
         Http::fake([
-            'https://provider.invalid/oauth2/token' => function () use ($duringToken) {
+            'https://api.superpdp.tech/oauth2/token' => function () use ($duringToken) {
                 $duringToken?->__invoke();
 
                 return Http::response($this->tokens);
             },
-            'https://provider.invalid/v1.beta/companies/me' => Http::response(array_replace($this->remote, $remote)),
+            'https://api.superpdp.tech/v1.beta/companies/me' => Http::response(array_replace($this->remote, $remote)),
         ]);
     };
     $this->oauth = new SuperPdpOAuthService;
@@ -194,7 +194,8 @@ it('blocks renewal on a changed identity without replacing tokens', function (st
     }
     expect(fn () => $this->oauth->refreshAccessToken($connection))->toThrow(RuntimeException::class);
     $after = $this->memory->rows['superpdp_connections'][$connection->id];
-    expect($after['status'])->toBe('error')->and($after['access_token'])->toBe($stored['access_token'])
+    expect($after['status'])->toBe($change === 'remote' ? 'error' : 'connected')
+        ->and($after['access_token'])->toBe($stored['access_token'])
         ->and($after['refresh_token'])->toBe($stored['refresh_token']);
 })->with(['binding', 'stored', 'remote']);
 
@@ -214,7 +215,7 @@ it('refuses a sandbox identity returned for a production company', function () {
     Http::assertSentCount(2);
 });
 
-it('still renews production tokens using the exact French identity', function () {
+it('refuses a production renewal from the sandbox process even with matching credentials', function () {
     config(['services.superpdp.environment' => 'production']);
     $this->memory->rows['companies'][3]['siret'] = '00123456700012';
     $query = ($this->begin)();
@@ -223,8 +224,8 @@ it('still renews production tokens using the exact French identity', function ()
     $connection = $this->oauth->exchangeAuthorizationCode('unit-code', $query['state']);
     $connection->update(['access_token_expires_at' => now()->subMinute()]);
     ($this->fake)($remote);
-    expect($this->oauth->refreshAccessToken($connection)->status)->toBe('connected');
-    Http::assertSentCount(2);
+    expect(fn () => $this->oauth->refreshAccessToken($connection))->toThrow(RuntimeException::class);
+    Http::assertNothingSent();
 });
 
 it('does not save renewed tokens when the binding changes during the exchange', function () {

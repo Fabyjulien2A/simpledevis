@@ -23,14 +23,14 @@ use Saloon\Http\PendingRequest;
 use Saloon\Http\Response;
 use Saloon\Http\Senders\GuzzleSender;
 use Tests\Support\BurgerQueenSandboxCii;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
 
 beforeEach(function () {
     Http::preventStrayRequests();
-    Config::preventStrayRequests();
     // Guzzle still constructs a handler for mocked requests. Supply a throwing
     // handler so the suite can run with every PHP network primitive disabled.
     Config::setSenderResolver(fn () => new class extends GuzzleSender
@@ -96,9 +96,6 @@ beforeEach(function () {
 
 afterEach(function () {
     Carbon::setTestNow();
-    Config::setSenderResolver(null);
-    Config::clearGlobalMiddleware();
-    Config::preventStrayRequests();
     Http::assertNothingSent();
 });
 

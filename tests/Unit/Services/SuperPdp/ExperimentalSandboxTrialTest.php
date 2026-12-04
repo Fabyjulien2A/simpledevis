@@ -24,9 +24,16 @@ use App\Services\SuperPdp\Experimental\TrialStorage;
 use App\Services\SuperPdp\SandboxDatabaseIsolation;
 use App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder;
 use App\Services\SuperPdp\Verification\VerificationObservation;
+use Bluerock\SuperPdp\Requests\Companies\GetCompanyMeRequest;
+use Bluerock\SuperPdp\Requests\DirectoryEntries\ListDirectoryEntriesRequest;
+use Bluerock\SuperPdp\Requests\Invoices\ConvertInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Invoices\GetInvoiceRequest;
+use Bluerock\SuperPdp\Requests\Sessions\GetSessionMeRequest;
+use Bluerock\SuperPdp\Requests\ValidationReports\CreateValidationReportRequest;
+use Bluerock\SuperPdp\SuperPdpConnector;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
-use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response as PsrResponse;
 use Illuminate\Database\Connection;
 use Illuminate\Database\ConnectionResolver;
@@ -38,15 +45,34 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Psr\Http\Message\RequestInterface;
 use Saloon\Config;
+use Saloon\Enums\Method;
+use Saloon\Http\Faking\MockClient;
+use Saloon\Http\Faking\MockResponse;
 use Saloon\Http\PendingRequest;
+use Saloon\Http\Request;
 use Saloon\Http\Response;
 use Saloon\Http\Senders\GuzzleSender;
+use Saloon\Repositories\Body\MultipartBodyRepository;
 use Symfony\Component\Process\Process;
 use Tests\Support\BurgerQueenSandboxCii;
+use Tests\Support\IsolatesSaloonConfig;
 use Tests\Support\PreparedCiiFixture;
 use Tests\TestCase;
 
-uses(TestCase::class);
+uses(TestCase::class, IsolatesSaloonConfig::class);
+
+final class OfflineTrialSender extends GuzzleSender
+{
+    public function __construct(private Closure $offlineHandler)
+    {
+        parent::__construct();
+    }
+
+    protected function defaultHandlerStack(): HandlerStack
+    {
+        return HandlerStack::create($this->offlineHandler);
+    }
+}
 
 beforeEach(function () {
     $this->previousResolver = Model::getConnectionResolver();
@@ -72,6 +98,7 @@ beforeEach(function () {
         }
     });
     Http::preventStrayRequests();
+    Config::setSenderResolver(static fn () => throw new RuntimeException('No HTTP sender outside synthetic runtime tests.'));
     Carbon::setTestNow('2026-11-13T17:00:00Z');
     $this->app->instance('env', 'sandbox');
     config([
@@ -98,25 +125,43 @@ beforeEach(function () {
     $this->xml = BurgerQueenSandboxCii::xml($this->preparation);
     // Synthetic SDK response objects ONLY. The 'live' branch tests provenance semantics;
     // these objects are never actual live evidence and never leave the temp fixture directory.
-    $this->response = function (string $path, string $body, string $source = 'live', string $token = 'offline-access') {
-        $response = new Response(new PsrResponse(200, [], $body), $this->createMock(PendingRequest::class),
-            new Request('GET', 'https://api.superpdp.tech/v1.beta/'.$path, ['Authorization' => 'Bearer '.$token]));
-        if ($source === 'simulated') {
-            $response->setMocked(true);
-        }
-        if ($source === 'cached') {
-            $response->setCached(true);
-        }
+    $this->response = static function (Request $request, string $body, string $source, ?string $token = null, string $contentType = 'application/json'): Response {
+        $connector = new class(accessToken: $token) extends SuperPdpConnector
+        {
+            protected function defaultSender(): GuzzleSender
+            {
+                return new OfflineTrialSender(static fn () => throw new LogicException('Fixture transport forbidden.'));
+            }
+        };
+        $connector->middleware()->onRequest(static function (PendingRequest $pending): void {
+            if ($pending->body() instanceof MultipartBodyRepository) {
+                $pending->headers()->add('Content-Type', 'multipart/form-data; boundary='.$pending->body()->getBoundary());
+            }
+        });
+        // The per-request MockClient satisfies Saloon's stray-request guard during construction.
+        // Build the receipt without sending so each provenance flag can be set independently.
+        $pending = $connector->createPendingRequest($request, new MockClient([$request::class => MockResponse::make()]));
+        $response = new Response(new PsrResponse(200, ['Content-Type' => $contentType], $body), $pending, $pending->createPsrRequest());
 
-        return $response;
+        return match ($source) {
+            'live' => $response,
+            'simulated' => $response->setMocked(true),
+            'cached' => $response->setCached(true),
+            default => throw new LogicException('Unknown synthetic response provenance.'),
+        };
     };
     $this->package = function (string $source = 'live', ?string $xml = null, ?string $validationInput = null) {
         $xml ??= $this->xml;
         $report = PreparedCiiFixture::report($xml);
+        $payload = json_encode($this->preparation['payload'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $convert = new ConvertInvoiceRequest($payload, 'en16931', 'cii', 'application/json');
+        $convert->headers()->add('Accept', 'application/xml');
+        $validate = new CreateValidationReportRequest(['invoice.xml' => $xml]);
         $conversion = VerificationObservation::fromResponse(['operation' => 'conversion', 'xml' => $xml,
-            'input_sha256' => CiiPreparationEvidence::hash($this->preparation['payload'])], ($this->response)('invoices/convert', $xml, $source));
+            'input_sha256' => CiiPreparationEvidence::hash($this->preparation['payload'])],
+            ($this->response)($convert, $xml, $source, contentType: 'application/xml'));
         $validation = VerificationObservation::fromResponse(['operation' => 'validation', 'report' => $report,
-            'input_sha256' => $validationInput ?? hash('sha256', $xml)], ($this->response)('validation_reports', json_encode($report), $source));
+            'input_sha256' => $validationInput ?? hash('sha256', $xml)], ($this->response)($validate, json_encode($report), $source));
 
         return TrialPackage::freeze($this->context, $this->company, $this->scenario, $conversion, $validation, 'Offline fixture operator', now()->toIso8601String());
     };
@@ -125,8 +170,10 @@ beforeEach(function () {
         'oauth2_sessions/me' => ['client_id' => 'offline-client', 'company_verification_status' => 'verified', 'user_identity_verification_status' => 'verified'],
         'directory_entries' => ['data' => [['company' => $remote, 'identifier' => '0225:315143296_18172', 'directory' => 'peppol', 'status' => 'created']]]];
     $this->seller = fn (string $source = 'live', string $token = 'offline-access') => array_map(
-        fn ($data, $path) => TrialSellerEvidence::fromResponse(($this->response)($path, json_encode($data), $source, $token)),
-        array_values($this->sellerData), array_keys($this->sellerData));
+        fn (string $path, Request $request) => TrialSellerEvidence::fromResponse(
+            ($this->response)($request, json_encode($this->sellerData[$path]), $source, $token)),
+        ['companies/me', 'oauth2_sessions/me', 'directory_entries'],
+        [new GetCompanyMeRequest, new GetSessionMeRequest, new ListDirectoryEntriesRequest]);
     $this->inspect = fn (TrialPackage $package, ?array $seller = null) => (new TrialGate)->inspect(
         $package, $this->context, $this->company, $this->connection, ...($seller ?? ($this->seller)()));
     $this->approval = fn (TrialPackage $p, string $reference) => [
@@ -151,8 +198,7 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    Config::setSenderResolver(static fn () => throw new RuntimeException('No HTTP sender outside synthetic runtime tests.'));
-    Config::preventStrayRequests();
+    Model::setConnectionResolver($this->previousResolver);
     foreach (glob($this->temp.DIRECTORY_SEPARATOR.'*') as $path) {
         unlink($path);
     }
@@ -160,8 +206,62 @@ afterEach(function () {
     Carbon::setTestNow();
     Http::assertNothingSent();
     expect(DB::getConnections())->toBe([]);
-    Model::setConnectionResolver($this->previousResolver);
+    foreach ($this->trialRuntimeState->requests ?? [] as $record) {
+        assertOfflineTrialRequest($record['psr'], $record['query'], $record['options'], $this->preparation['payload'], $this->xml);
+    }
 });
+
+// Validate outside TrialRuntime so a request assertion cannot be caught as an expected uncertain outcome.
+function assertOfflineTrialRequest(RequestInterface $request, array $query, array $options, array $payload, string $xml): void
+{
+    $uri = $request->getUri();
+    $path = $uri->getPath();
+    $documentary = in_array($path, ['/v1.beta/invoices/convert', '/v1.beta/validation_reports'], true);
+    $write = $documentary || $path === '/v1.beta/invoices';
+    $body = (string) $request->getBody();
+    $contentType = $request->getHeaderLine('Content-Type');
+    expect((string) $uri->withQuery(''))->toBe('https://api.superpdp.tech'.$path)
+        ->and($request->getMethod())->toBe($write ? Method::POST->value : Method::GET->value)
+        ->and($request->getHeaderLine('Authorization'))->toBe($documentary ? '' : 'Bearer offline-access')
+        ->and($options['allow_redirects'])->toBeFalse()->and($options['verify'])->toBeTrue();
+
+    switch ($path) {
+        case '/v1.beta/invoices/convert':
+            expect($query)->toBe(['from' => 'en16931', 'to' => 'cii'])->and($contentType)->toBe('application/json')
+                ->and($request->getHeaderLine('Accept'))->toBe('application/xml')
+                ->and($body)->toBe(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+            break;
+        case '/v1.beta/validation_reports':
+            expect($query)->toBe([])->and($contentType)->toStartWith('multipart/form-data; boundary=');
+            $boundary = substr($contentType, strlen('multipart/form-data; boundary='));
+            expect($boundary)->not->toBeEmpty()
+                ->and($body)->toStartWith("--{$boundary}\r\n")->toContain('name="file_name"; filename="invoice.xml"')
+                ->toEndWith("\r\n\r\n{$xml}\r\n--{$boundary}--\r\n");
+            break;
+        case '/v1.beta/invoices':
+            expect(array_keys($query))->toBe(['external_id'])
+                ->and($query['external_id'])->toMatch('/\A[0-9a-f-]{36}\z/')
+                ->and($contentType)->toBe('application/xml')->and($body)->toBe($xml);
+            break;
+        case '/v1.beta/invoice_events':
+            $expected = ['invoice_id' => '42', 'limit' => '100'];
+            if (isset($query['starting_after_id'])) {
+                $expected['starting_after_id'] = '1';
+            }
+            ksort($query);
+            expect($query)->toBe($expected)->and($body)->toBe('');
+            break;
+        case '/v1.beta/invoices/42':
+            $original = isset($query['format']);
+            expect($query)->toBe($original ? ['format' => 'original'] : [])
+                ->and($request->getHeaderLine('Accept'))->toBe($original ? 'application/xml' : 'application/json')
+                ->and($body)->toBe('');
+            break;
+        default:
+            expect($path)->toBeIn(['/v1.beta/companies/me', '/v1.beta/oauth2_sessions/me', '/v1.beta/directory_entries'])
+                ->and($query)->toBe([])->and($body)->toBe('');
+    }
+}
 
 // Real SDK request construction with a mandatory in-memory Guzzle handler. No
 // sockets, MockClient fallback, PDO, or real live evidence is involved.
@@ -193,11 +293,12 @@ function offlineTrialRuntime($test): array
         }
     };
     $state = (object) ['requests' => [], 'timeout' => false, 'foreign' => false, 'hasAfter' => true, 'invalidReport' => false];
+    $test->trialRuntimeState = $state;
     $handler = function (RequestInterface $request, array $options) use ($test, $state, $root) {
         $path = $request->getUri()->getPath();
         parse_str($request->getUri()->getQuery(), $query);
         $state->requests[] = ['method' => $request->getMethod(), 'path' => $path, 'query' => $query,
-            'body' => (string) $request->getBody(), 'options' => $options];
+            'psr' => $request, 'options' => $options];
         expect(is_file($root.'/requests.jsonl'))->toBeTrue();
         $status = 200;
         $headers = ['Content-Type' => 'application/json'];
@@ -216,9 +317,10 @@ function offlineTrialRuntime($test): array
             $history = (new TrialLedger($root))->history();
             expect(end($history)['phase'])->toBe('claimed');
             expect((string) $request->getBody())->toBe($test->xml)->and($query)->not->toHaveKey('disable_pre_check');
+            expect($query['external_id'])->toBe(end($history)['attempt_reference']);
             expect($options['allow_redirects'])->toBeFalse()->and($options['verify'])->toBeTrue();
             if ($state->timeout) {
-                throw new RuntimeException('Synthetic connection timeout');
+                throw new ConnectException('Synthetic connection timeout', $request);
             }
             $body = json_encode(['id' => 42, 'company_id' => 18172, 'direction' => 'out',
                 'external_id' => $query['external_id'], 'created_at' => now()->toIso8601String()]);
@@ -240,18 +342,7 @@ function offlineTrialRuntime($test): array
         return Create::promiseFor(new PsrResponse($status, $headers, $body));
     };
     Config::allowStrayRequests(); // The handler below has no network fallback.
-    Config::setSenderResolver(fn () => new class($handler) extends GuzzleSender
-    {
-        public function __construct(private Closure $offlineHandler)
-        {
-            parent::__construct();
-        }
-
-        protected function defaultHandlerStack(): HandlerStack
-        {
-            return HandlerStack::create($this->offlineHandler);
-        }
-    });
+    Config::setSenderResolver(fn () => new OfflineTrialSender($handler));
 
     return [$runtime, $state];
 }
@@ -260,6 +351,10 @@ it('prepares durable raw artifacts through the SDK, then sends once and follows 
     [$runtime, $state] = offlineTrialRuntime($this);
     $prepared = $runtime->prepare('2026-11-13', '2026-12-13', 'Fixture operator');
     expect($prepared['status'])->toBe('reserved')->and($prepared['routing_api_verified'])->toBeFalse();
+    expect(array_column($state->requests, 'path'))->toBe([
+        '/v1.beta/companies/me', '/v1.beta/oauth2_sessions/me', '/v1.beta/directory_entries',
+        '/v1.beta/invoices/convert', '/v1.beta/validation_reports',
+    ]);
     expect(hash_file('sha256', $prepared['cii']))->toBe($prepared['cii_sha256'])
         ->and(hash_file('sha256', $prepared['validation_report']))->toBe($prepared['validation_report_sha256']);
     $count = count($state->requests);
@@ -269,7 +364,8 @@ it('prepares durable raw artifacts through the SDK, then sends once and follows 
     $result = $runtime->deposit($expected, 'Fixture operator');
     expect($result['status'])->toBe('accepted')->and($result['provider_invoice_id'])->toBe(42);
     $count = count($state->requests);
-    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))->toThrow(RuntimeException::class);
+    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))
+        ->toThrow(RuntimeException::class, 'Attempt already consumed; consult/reconcile, never resend.');
     expect(count($state->requests))->toBe($count);
     $result = $runtime->consult($expected, 'Fixture reader');
     expect($result['events']['cursor'])->toBe(1)->and($result['events']['has_after'])->toBeTrue();
@@ -286,9 +382,11 @@ it('never retries a timed out SDK deposit and reconciles only a positive origina
     expect($runtime->deposit($expected, 'Fixture operator')['status'])->toBe('unknown');
     $posts = fn () => count(array_filter($state->requests, fn ($r) => $r['path'] === '/v1.beta/invoices' && $r['method'] === 'POST'));
     expect($posts())->toBe(1);
-    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))->toThrow(RuntimeException::class);
+    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))
+        ->toThrow(RuntimeException::class, 'Attempt already consumed; consult/reconcile, never resend.');
     $state->foreign = true;
-    expect(fn () => $runtime->consult($expected, 'Fixture reader', 42))->toThrow(RuntimeException::class);
+    expect(fn () => $runtime->consult($expected, 'Fixture reader', 42))
+        ->toThrow(RuntimeException::class, 'Foreign or uncorrelated outgoing invoice refused.');
     $state->foreign = false;
     expect($runtime->consult($expected, 'Fixture reader', 42)['status'])->toBe('accepted')->and($posts())->toBe(1);
 });
@@ -299,7 +397,8 @@ it('refuses mismatched approval digests before any SDK read or write', function 
     $expected = array_intersect_key($prepared, array_flip(['package_sha256', 'cii_sha256', 'attempt_reference']));
     $expected['cii_sha256'] = str_repeat('0', 64);
     $count = count($state->requests);
-    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))->toThrow(RuntimeException::class);
+    expect(fn () => $runtime->deposit($expected, 'Fixture operator'))
+        ->toThrow(RuntimeException::class, 'Prepared UUID or reviewed digest mismatch.');
     expect(count($state->requests))->toBe($count);
 });
 
@@ -576,35 +675,49 @@ it('freezes a separate invoice and archive while preserving manual provenance an
     $copy['routing']['api_verified'] = true;
     expect($p->manifest['routing']['api_verified'])->toBeFalse();
     file_put_contents($path, 'changed');
-    expect(fn () => TrialPackage::verifyArchive($path, $p->sha256()))->toThrow(RuntimeException::class);
-    expect(fn () => $p->archive($this->temp))->toThrow(RuntimeException::class);
+    expect(fn () => TrialPackage::verifyArchive($path, $p->sha256()))
+        ->toThrow(RuntimeException::class, 'Frozen experimental archive missing or changed.');
+    expect(fn () => $p->archive($this->temp))->toThrow(RuntimeException::class, 'Frozen experimental archive missing or changed.');
 });
 
 it('refuses simulated or cached documentary and seller evidence', function (string $source) {
-    expect(fn () => ($this->inspect)(($this->package)($source)))->toThrow(RuntimeException::class);
-    expect(fn () => ($this->inspect)(($this->package)(), ($this->seller)($source)))->toThrow(RuntimeException::class);
+    $package = ($this->package)($source);
+    expect($package->manifest['conversion']['source'])->toBe($source)
+        ->and($package->manifest['validation']['source'])->toBe($source);
+    expect(fn () => ($this->inspect)($package))
+        ->toThrow(RuntimeException::class, 'Real provider conversion and validation required.');
+    $livePackage = ($this->package)();
+    $seller = ($this->seller)($source);
+    expect(array_map(fn (TrialSellerEvidence $receipt) => $receipt->proof->source, $seller))->toBe(array_fill(0, 3, $source));
+    expect(fn () => ($this->inspect)($livePackage, $seller))
+        ->toThrow(RuntimeException::class, 'Fresh live seller identity, session and address required.');
 })->with(['simulated', 'cached']);
 
 it('refuses a validation receipt bound to another CII and hidden alternate destinations', function () {
-    expect(fn () => ($this->package)('live', validationInput: str_repeat('0', 64)))->toThrow(RuntimeException::class);
-    expect(fn () => ($this->package)('live', str_replace('315143296_18171', '315143296_18171_replyto', $this->xml)))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->package)('live', validationInput: str_repeat('0', 64)))
+        ->toThrow(RuntimeException::class, 'Exact conversion and validation receipts required.');
+    expect(fn () => ($this->package)('live', str_replace('315143296_18171', '315143296_18171_replyto', $this->xml)))
+        ->toThrow(RuntimeException::class, 'Identifiant XML différent du profil CII sandbox');
 });
 
 it('refuses changed OAuth credentials and remote seller identity', function () {
     $p = ($this->package)();
-    expect(fn () => ($this->inspect)($p, ($this->seller)('live', 'another-token')))->toThrow(RuntimeException::class);
+    $differentToken = ($this->seller)('live', 'another-token');
+    expect(fn () => ($this->inspect)($p, $differentToken))
+        ->toThrow(RuntimeException::class, 'Seller receipts do not belong to the current OAuth token.');
     $this->sellerData['companies/me']['id'] = 18171;
-    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class, 'Fresh live seller identity, session and address required.');
 });
 
 it('refuses stale evidence even with a new approval and checks OAuth expiry margin', function () {
     $p = ($this->package)();
     $proofs = ($this->seller)();
     Carbon::setTestNow(now()->addSeconds(901));
-    expect(fn () => ($this->inspect)($p, $proofs))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->inspect)($p, $proofs))
+        ->toThrow(RuntimeException::class, 'Fresh live seller identity, session and address required.');
     Carbon::setTestNow('2026-11-13T17:00:00Z');
     $this->connection->access_token_expires_at = now()->addMinutes(5);
-    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class, 'Decryptable, active OAuth credentials required; no refresh.');
 });
 
 it('refuses every non-approved scope', function (string $change) {
@@ -617,7 +730,13 @@ it('refuses every non-approved scope', function (string $change) {
         'buyer' => config(['services.superpdp.sandbox_identity.number' => '000000001']),
         'provider' => $this->connection->superpdp_company_id = 18171,
     };
-    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class);
+    $reason = match ($change) {
+        'production', 'config' => 'Only the isolated sandbox database is permitted.',
+        'company', 'owner' => 'Entreprise locale ou propriétaire non autorisé',
+        'buyer' => 'Contexte réservé au profil sandbox isolé',
+        'provider' => 'Experimental sandbox scope or immutable package mismatch.',
+    };
+    expect(fn () => ($this->inspect)($p))->toThrow(RuntimeException::class, $reason);
 })->with(['production', 'config', 'company', 'owner', 'buyer', 'provider']);
 
 it('requires an exact approval and leaves provider prechecks enabled in the unsent SDK request', function (string $field, mixed $value) {
@@ -626,10 +745,14 @@ it('requires an exact approval and leaves provider prechecks enabled in the unse
     $approval = ($this->approval)($p, $attempt['attempt_reference']);
     $plan = (new TrialGate)->requestPlan($p, $attempt['attempt_reference'], $approval);
     expect($plan->resolveEndpoint())->toBe('/v1.beta/invoices')
+        ->and($plan->getMethod())->toBe(Method::POST)
+        ->and($plan->headers()->get('Content-Type'))->toBe('application/xml')
+        ->and($plan->body()->all())->toBe($p->xml)
         ->and($plan->query()->all())->not->toHaveKey('disable_pre_check')
         ->and($plan->query()->get('external_id'))->toBe($attempt['attempt_reference']);
     $approval[$field] = $value;
-    expect(fn () => (new TrialGate)->requestPlan($p, $attempt['attempt_reference'], $approval))->toThrow(RuntimeException::class);
+    expect(fn () => (new TrialGate)->requestPlan($p, $attempt['attempt_reference'], $approval))
+        ->toThrow(RuntimeException::class, 'Explicit scoped experimental deposit approval required.');
 })->with([
     ['recipient', '0225:315143296_18171_replyto'], ['provider_company_id', 18171],
     ['local_company_id', 4], ['environment', 'production'], ['disable_pre_check', true],
@@ -653,8 +776,10 @@ it('claims durably once and permanently refuses replay after every result', func
         'external_id' => $attempt['attempt_reference'], 'created_at' => now()->toIso8601String()]) : $body;
     $result = $reopened->recordOutcome($p, $claim['claim_token'], $http, $body);
     expect($result['status'])->toBe($expected);
-    expect(fn () => ($this->claim)($p, $approval, $reopened))->toThrow(RuntimeException::class);
-    expect(fn () => $reopened->recordOutcome($p, $claim['claim_token'], $http, $body))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->claim)($p, $approval, $reopened))
+        ->toThrow(RuntimeException::class, 'Attempt already consumed; no replay');
+    expect(fn () => $reopened->recordOutcome($p, $claim['claim_token'], $http, $body))
+        ->toThrow(RuntimeException::class, 'Current durable claim required.');
 })->with([[200, 'valid', 'accepted'], [400, '{"http_status_code":400,"message":"fixture"}', 'rejected'],
     [null, null, 'unknown'], [500, '{}', 'unknown'], [200, '{"id":1,"id":2}', 'unknown']]);
 
@@ -662,11 +787,14 @@ it('fails closed after a crash, incomplete ledger or a changed package', functio
     $p = ($this->package)();
     $attempt = $this->ledger->reserve($p);
     ($this->claim)($p, ($this->approval)($p, $attempt['attempt_reference']));
-    expect(fn () => ($this->claim)($p, ($this->approval)($p, $attempt['attempt_reference']), new TrialLedger($this->temp)))->toThrow(RuntimeException::class);
+    expect(fn () => ($this->claim)($p, ($this->approval)($p, $attempt['attempt_reference']), new TrialLedger($this->temp)))
+        ->toThrow(RuntimeException::class, 'Attempt already consumed; no replay');
     Carbon::setTestNow(now()->addSecond());
-    expect(fn () => $this->ledger->reserve(($this->package)()))->toThrow(RuntimeException::class);
+    $changedPackage = ($this->package)();
+    expect(fn () => $this->ledger->reserve($changedPackage))
+        ->toThrow(RuntimeException::class, 'The first-deposit slot belongs to a different frozen package.');
     file_put_contents($this->temp.DIRECTORY_SEPARATOR.'burger-queen-3-tricatel-first-deposit.jsonl', '{partial', FILE_APPEND);
-    expect(fn () => $this->ledger->reserve($p))->toThrow(RuntimeException::class);
+    expect(fn () => $this->ledger->reserve($p))->toThrow(RuntimeException::class, 'Incomplete ledger; manual investigation required');
 });
 
 it('fails closed on a competing file lock without changing the journal', function () {
@@ -675,7 +803,7 @@ it('fails closed on a competing file lock without changing the journal', functio
     $handle = fopen($this->temp.DIRECTORY_SEPARATOR.'burger-queen-3-tricatel-first-deposit.jsonl', 'r+b');
     flock($handle, LOCK_EX);
     try {
-        expect(fn () => $this->ledger->reserve($p))->toThrow(RuntimeException::class);
+        expect(fn () => $this->ledger->reserve($p))->toThrow(RuntimeException::class, 'Experimental ledger busy.');
     } finally {
         flock($handle, LOCK_UN);
         fclose($handle);
@@ -700,8 +828,14 @@ it('does not consume a reservation when approval, seller freshness or archived b
     if ($failure === 'seller') {
         $seller = ($this->seller)();
     }
+    $reason = match ($failure) {
+        'approval', 'duration' => 'Explicit scoped experimental deposit approval required.',
+        'archive' => 'Frozen experimental archive missing or changed.',
+        'expiry' => 'Decryptable, active OAuth credentials required; no refresh.',
+        'seller', 'stale' => 'Fresh live seller identity, session and address required.',
+    };
     expect(fn () => (new TrialGate)->prepareClaim($p, $this->context, $this->company, $this->connection,
-        $seller[0], $seller[1], $seller[2], $path, $this->ledger, $approval))->toThrow(RuntimeException::class);
+        $seller[0], $seller[1], $seller[2], $path, $this->ledger, $approval))->toThrow(RuntimeException::class, $reason);
     expect($this->ledger->history())->toHaveCount(1);
 })->with(['approval', 'duration', 'archive', 'seller', 'expiry', 'stale']);
 
@@ -714,7 +848,8 @@ it('refuses checksum damage and an empty preexisting ledger without recreating i
     $this->ledger->reserve($p);
     $path = $this->temp.DIRECTORY_SEPARATOR.'burger-queen-3-tricatel-first-deposit.jsonl';
     file_put_contents($path, $empty ? '' : str_replace('reserved', 'changed', file_get_contents($path)));
-    expect(fn () => $this->ledger->reserve($p))->toThrow(RuntimeException::class);
+    expect(fn () => $this->ledger->reserve($p))
+        ->toThrow(RuntimeException::class, $empty ? 'Incomplete ledger; manual investigation required' : 'Changed ledger; manual investigation required.');
 })->with([false, true]);
 
 it('does not treat a foreign, malformed, redirected or ambiguous response as acceptance', function (?int $http, string $body) {
@@ -805,16 +940,30 @@ it('resolves unknown only with fresh positive metadata and the exact original, w
     }
     $xml = $failure === 'original' ? $p->xml.' ' : $p->xml;
     $source = $failure === 'simulated' ? 'simulated' : 'live';
-    $metadata = VerificationObservation::fromResponse($data, ($this->response)('invoices/42', json_encode($data), $source));
-    $original = VerificationObservation::fromResponse(['xml' => $xml], ($this->response)('invoices/42?format=original', $xml, $source));
+    $metadata = VerificationObservation::fromResponse($data,
+        ($this->response)(new GetInvoiceRequest(42), json_encode($data), $source, 'offline-access'));
+    $readOriginal = new GetInvoiceRequest(42);
+    $readOriginal->query()->add('format', 'original');
+    $readOriginal->headers()->add('Accept', 'application/xml');
+    $original = VerificationObservation::fromResponse(['xml' => $xml],
+        ($this->response)($readOriginal, $xml, $source, 'offline-access', 'application/xml'));
     if ($failure !== 'none') {
-        expect(fn () => $this->ledger->reconcilePositive($p, $readApproval, $metadata, $original))->toThrow(RuntimeException::class);
+        $reason = match ($failure) {
+            'simulated' => 'Fresh live reconciliation receipts required.',
+            'approval' => 'Explicit scoped experimental deposit approval required.',
+            default => 'No positive match; outcome stays unknown and replay stays forbidden.',
+        };
+        expect(fn () => $this->ledger->reconcilePositive($p, $readApproval, $metadata, $original))
+            ->toThrow(RuntimeException::class, $reason);
         $history = $this->ledger->history();
         expect(end($history)['status'])->toBe('unknown');
     } else {
         $result = $this->ledger->reconcilePositive($p, $readApproval, $metadata, $original);
         expect($result['status'])->toBe('accepted')->and($result['provider_invoice_id'])->toBe(42);
-        expect(fn () => ($this->claim)($p, ($this->approval)($p, $attempt['attempt_reference'])))->toThrow(RuntimeException::class);
+        // Keep the in-memory token valid past the time jump to reach the replay guard.
+        $this->connection->access_token_expires_at = now()->addHour();
+        expect(fn () => ($this->claim)($p, ($this->approval)($p, $attempt['attempt_reference'])))
+            ->toThrow(RuntimeException::class, 'Attempt already consumed; no replay');
     }
 })->with(['none', 'foreign', 'correlation', 'missing', 'approval', 'original', 'simulated']);
 
@@ -835,6 +984,7 @@ it('persists full event pages and the cursor atomically and keeps asynchronous r
     expect($last['status'])->toBe('accepted')->and($last['event_summary']['asynchronous_failure'])->toBeTrue()
         ->and($last['event_summary']['cursor'])->toBe(1)->and($last['event_summary']['has_after'])->toBeTrue();
     $event['invoice_id'] = 99;
-    expect(fn () => $this->ledger->recordEventPage($p, $approval, ['data' => [$event], 'has_after' => false]))->toThrow(RuntimeException::class);
+    expect(fn () => $this->ledger->recordEventPage($p, $approval, ['data' => [$event], 'has_after' => false]))
+        ->toThrow(RuntimeException::class, 'Malformed, unordered or foreign event refused.');
     expect($this->ledger->history())->toHaveCount(count($history));
 });

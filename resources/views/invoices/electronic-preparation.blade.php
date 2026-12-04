@@ -8,17 +8,19 @@
         <a href="{{ route('invoices.show', $invoice) }}" class="text-indigo-700 underline">Retour à la facture {{ $invoice->invoice_number }}</a>
         <section class="rounded-3xl border bg-white p-6 shadow-lg" aria-labelledby="preparation-title">
             <h3 id="preparation-title" class="text-xl font-semibold">Facture {{ $invoice->invoice_number }}</h3>
-            <p class="mt-2 text-sm text-gray-700">La consultation ne déclenche aucun appel SUPER PDP. La vérification de destination nécessite une action explicite. Aucune modification de facture, génération de document distant ou émission.</p>
+            <p class="mt-2 text-sm text-gray-700">La consultation ne déclenche aucun appel SUPER PDP. Les vérifications nécessitent une action explicite.</p>
             <p class="mt-2 text-sm text-gray-700">Le XML interne SimpleDevis n’est pas le CII électronique. Cette consultation ne génère aucun de ces documents.</p>
             <dl class="mt-4 space-y-3">
                 <div>
                     <dt class="font-semibold">Éligible au profil pris en charge</dt>
                     <dd>{{ $emissionDiagnostic['local_checks_passed'] ? (\App\Services\SuperPdp\SandboxInvoiceProfile::is($invoice) ? 'Contrôles locaux du document Sandbox SUPER PDP réussis.' : 'Oui — contrôles locaux réussis pour le profil France B2B, facture ordinaire 380 en EUR.') : 'Non — contrôles locaux à compléter ; consulter les motifs ci-dessous.' }}</dd>
                 </div>
+                @if($ciiResult['state'] === 'none')
                 <div>
                     <dt class="font-semibold">Prête à être envoyée</dt>
                     <dd>Non — ce contrôle de destination ne valide pas l’ensemble des conditions d’envoi. Aucun envoi n’est activé.</dd>
                 </div>
+                @endif
             </dl>
         </section>
 
@@ -27,14 +29,34 @@
         @endif
 
         @if(\App\Services\SuperPdp\SandboxInvoiceProfile::is($invoice))
-            <p class="rounded-xl border bg-white p-4">Qualification sandbox distincte : des observations SDK récentes du vendeur, de sa session et de la publication Tricatel doivent être sélectionnées par l’autorisation serveur de préparation. Une déclaration manuelle ou l’annuaire français SIREN ne les remplace pas.</p>
+            @include('invoices.partials.sandbox-party-verification')
         @else
             @include('invoices.partials.destination-verification')
+            @if($canVerifyParties)
+                <section class="rounded-3xl border bg-white p-6 shadow-lg" aria-labelledby="qualification-parties-title">
+                    <h3 id="qualification-parties-title" class="text-lg font-semibold">Identité du vendeur et destination</h3>
+                    @if($qualifiedParties)
+                        <p class="mt-2 text-sm text-gray-700">Les preuves sont valides jusqu’au {{ \Illuminate\Support\Carbon::createFromTimestamp($qualifiedParties['valid_until'], 'Europe/Paris')->format('d/m/Y à H:i') }}.</p>
+                    @else
+                        @if(session('party_verification_error'))
+                            <p class="mt-2 text-sm text-red-800" role="alert">{{ session('party_verification_error') }}</p>
+                        @endif
+                        <form class="mt-4" method="POST" action="{{ route('invoices.verify-parties', $invoice) }}">
+                            @csrf
+                            <x-primary-button>Vérifier les parties</x-primary-button>
+                        </form>
+                    @endif
+                </section>
+            @endif
         @endif
 
         @include('invoices.partials.local-document-preparation')
 
         @include('invoices.partials.cii-document-readiness')
+
+        @if($productionStatus)
+            @include('invoices.partials.production-emission')
+        @endif
 
         <section class="rounded-3xl border bg-white p-6 shadow-lg" aria-labelledby="frozen-parties-title">
             <h3 id="frozen-parties-title" class="text-lg font-semibold">Informations figées à la finalisation</h3>
@@ -54,7 +76,14 @@
                                     <dt>Adresse de facturation électronique déclarée</dt>
                                     <dd>{{ $context[$key.'_electronic_address']['scheme'] ?? 'Non renseignée' }} / {{ $context[$key.'_electronic_address']['value'] ?? 'Non renseignée' }}</dd>
                                 </div>
-                                <div><dt>Qualification de l’adresse</dt><dd>{{ $key === 'buyer' && ($destinationReport['verified'] ?? false) ? 'Destination qualifiée par une preuve récente de l’annuaire.' : 'Non vérifiée — une adresse déclarée ne prouve pas le routage.' }}</dd></div>
+                                <div>
+                                    <dt>Qualification de l’adresse</dt>
+                                    <dd>{{ match (true) {
+                                        ($sandboxParties['state'] ?? null) === 'passed' => 'Vérification des parties sandbox réussie.',
+                                        $key === 'buyer' && ($destinationReport['verified'] ?? false) => 'Destination qualifiée par une preuve récente de l’annuaire.',
+                                        default => 'Non vérifiée — une adresse déclarée ne prouve pas le routage.',
+                                    } }}</dd>
+                                </div>
                             </dl>
                         </div>
                     @endforeach

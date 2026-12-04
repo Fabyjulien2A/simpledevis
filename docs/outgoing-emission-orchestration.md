@@ -180,3 +180,61 @@ les PDF, Stripe, les routes et la réception ne sont pas modifiés par cette ét
   (avertissements de conversion CRLF/LF sur des fichiers préexistants seulement).
 - Aucun test de concurrence réel MariaDB ni appel réseau réel. Les seules migrations
   exécutées par cette étape appartiennent aux bases SQLite en mémoire des tests.
+
+## Synchronisation automatique des statuts sortants sandbox
+
+Le [mode pilote et la procédure Windows](pilote-suivi-sortant-superpdp.md)
+permettent d’observer deux créneaux sur une nouvelle facture désignée.
+
+`superpdp:sync-outgoing-statuses` est planifiée aux minutes 05, 20, 35 et 50
+du profil sandbox. Elle exige `SUPERPDP_SANDBOX_OUTGOING_STATUS_AUTO_SYNC_ENABLED`
+et `SUPERPDP_SANDBOX_OUTGOING_STATUS_READ_ENABLED`. L’option automatique vaut
+`false` par défaut. Le verrou MySQL global protège aussi les déclenchements
+Artisan directs. Chaque facture conserve son verrou commun au Web et à Artisan.
+Le budget est vérifié avant chaque nouvelle requête. Un renouvellement nécessite
+au moins 65 secondes disponibles pour l’échange et la vérification de l’identité.
+
+La présélection cible les dépôts acceptés avec une dernière tentative acceptée.
+Le service vérifie ensuite le rattachement sous verrou avant toute lecture.
+Le lot prend une facture échue par entreprise à tour de rôle, en reprenant après
+la dernière entreprise traitée. Dans chaque entreprise, la plus ancienne échéance
+passe en premier. Une facture dont il reste des pages peut reprendre dès le passage
+suivant. Les pages déjà enregistrées conservent leur curseur après une interruption.
+
+Une facture est ancienne au bout de sept jours depuis son acceptation
+(`sent_at`, puis date de fin de la tentative acceptée). Une date indisponible
+garde la cadence récente. Une facture ancienne est stable après une lecture
+complète sans nouvel événement. Le dernier statut métier `fr:212` applique
+la cadence d’encaissement, y compris après un nouvel événement. Les autres
+factures anciennes repassent à la cadence récente quand de nouveaux événements
+arrivent. Chaque facture recevable garde une échéance future. Les échéances
+normales suivent le créneau de départ afin qu’un passage qui dure quelques
+secondes ne manque pas le créneau suivant.
+
+| Variable préfixée par `SUPERPDP_SANDBOX_OUTGOING_STATUS_` | Défaut |
+| --- | --- |
+| `AUTO_SYNC_ENABLED` | `false` |
+| `BATCH_SIZE` | 5 factures, plafond 50 |
+| `PAGE_LIMIT` | 3 pages par facture, plafond 10 |
+| `PAGE_SIZE` | 100 événements par page, plafond 100 |
+| `BUDGET_SECONDS` | 180 secondes, plage 70 à 600 |
+| `OLD_DAYS` | 7 jours |
+| `RECENT_MINUTES` | 15 minutes |
+| `STABLE_MINUTES` | 180 minutes |
+| `COLLECTED_MINUTES` | 1 440 minutes |
+| `RETRY_MINUTES` / `RETRY_MAX_MINUTES` | 15 / 180 minutes |
+| `QUOTA_MINUTES` | 15 minutes si `Retry-After` est manquant ou invalide |
+
+La migration sandbox ajoute trois tables. `sandbox_outgoing_status_invoices`
+stocke la prochaine échéance et le nombre d’échecs par registre électronique.
+`sandbox_outgoing_status_control` contient la position de rotation des entreprises
+et l’expiration de la pause globale. `sandbox_outgoing_status_connections`
+mémorise l’empreinte de la génération chiffrée d’une connexion à suspendre.
+Une reconnexion qualifiée remplace cette génération. `last_status_sync_at`
+continue d’indiquer quand une page d’événements a été enregistrée.
+
+Un HTTP 429 prolonge la pause commune du suivi sortant en respectant
+`Retry-After`. Une erreur de réseau ou un 5xx décale la facture avec une
+temporisation exponentielle bornée et laisse le lot poursuivre. Une réponse 401
+portant explicitement `invalid_token` seule déclenche la reprise OAuth existante.
+Un échange OAuth incertain garde le blocage durable et requiert une reconnexion.

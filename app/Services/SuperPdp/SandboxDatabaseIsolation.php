@@ -50,7 +50,7 @@ final class SandboxDatabaseIsolation
             || config('database.default') !== self::CONNECTION || ! is_array($connections)
             || array_keys($connections) !== [self::CONNECTION]
             || ($connections[self::CONNECTION]['database'] ?? null) !== self::DATABASE) {
-            throw new RuntimeException('Only the isolated sandbox database is permitted.');
+            throw new SuperPdpScopeMismatch('Only the isolated sandbox database is permitted.');
         }
         if (app()->bound(self::class)) {
             app(self::class)->assertCurrent();
@@ -62,7 +62,7 @@ final class SandboxDatabaseIsolation
         $config = $this->app['config'];
         if ($config->get('app.env') !== 'sandbox' || $config->get('database.default') !== self::CONNECTION
             || $config->get('database.connections') !== [self::CONNECTION => $this->configuration]) {
-            throw new RuntimeException('Sandbox SQL scope changed during execution.');
+            throw new SuperPdpScopeMismatch('Sandbox SQL scope changed during execution.');
         }
     }
 

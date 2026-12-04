@@ -6,21 +6,27 @@ use App\Http\Controllers\ClientDirectoryController;
 use App\Http\Controllers\CompanySettingController;
 use App\Http\Controllers\CreditNoteController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\EReportingAssessmentController;
 use App\Http\Controllers\InvoiceController;
 use App\Http\Controllers\InvoiceCiiDownloadController;
 use App\Http\Controllers\InvoiceCiiPreparationRequestController;
 use App\Http\Controllers\InvoiceElectronicPreparationController;
 use App\Http\Controllers\InvoiceElectronicEmissionController;
+use App\Http\Controllers\InvoiceOutgoingStatusController;
 use App\Http\Controllers\InvoiceDestinationVerificationController;
+use App\Http\Controllers\InvoicePartyVerificationController;
 use App\Http\Controllers\InvoiceFinalizationSummaryController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\QuoteController;
+use App\Http\Controllers\SandboxPartyVerificationController;
 use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SubscriptionController;
+use App\Http\Controllers\StripeWebhookController;
 use App\Http\Controllers\SuperPdpController;
 use App\Http\Controllers\SupplierInvoiceController;
 use App\Http\Controllers\TricatelDraftPreviewController;
 use Illuminate\Support\Facades\Route;
+use Laravel\Cashier\Http\Controllers\PaymentController;
 
 /*
 |--------------------------------------------------------------------------
@@ -55,6 +61,12 @@ Route::view('/cgv', 'legal.cgv')
 */
 
 require __DIR__.'/auth.php';
+
+Route::prefix(config('cashier.path'))->name('cashier.')->group(function () {
+    Route::get('payment/{id}', [PaymentController::class, 'show'])->name('payment');
+    Route::post('webhook', [StripeWebhookController::class, 'handleWebhook'])
+        ->withoutMiddleware('web')->name('webhook');
+});
 
 /*
 |--------------------------------------------------------------------------
@@ -97,6 +109,8 @@ Route::middleware(['auth'])->group(function () {
 
     Route::get('/profile', [ProfileController::class, 'edit'])
         ->name('profile.edit');
+    Route::get('/profile/donnees', [ProfileController::class, 'export'])
+        ->middleware('throttle:5,1')->name('profile.export');
 
     Route::patch('/profile', [ProfileController::class, 'update'])
         ->name('profile.update');
@@ -170,8 +184,21 @@ Route::middleware(['auth'])->group(function () {
 
     Route::get('/invoices/{invoice}/electronic-preparation', InvoiceElectronicPreparationController::class)
         ->name('invoices.electronic-preparation');
+    Route::post('/invoices/{invoice}/electronic-preparation/sandbox-parties', [SandboxPartyVerificationController::class, 'seller'])
+        ->middleware('throttle:sandbox-party-verification')->name('invoices.sandbox-parties.seller');
+    Route::get('/invoices/{invoice}/sandbox-parties/tricatel/{challenge}', [SandboxPartyVerificationController::class, 'buyer'])
+        ->whereUuid('challenge')->middleware('signed')->name('invoices.sandbox-parties.tricatel');
+    Route::post('/invoices/{invoice}/sandbox-parties/tricatel/{challenge}', [SandboxPartyVerificationController::class, 'confirmBuyer'])
+        ->whereUuid('challenge')->middleware(['signed', 'throttle:sandbox-party-verification']);
     Route::post('/invoices/{invoice}/electronic-emission', InvoiceElectronicEmissionController::class)
         ->middleware('throttle:electronic-emission-request')->name('invoices.request-electronic-emission');
+    Route::post('/invoices/{invoice}/electronic-emission/france/{operation}', \App\Http\Controllers\ProductionInvoiceEmissionController::class)
+        ->whereIn('operation', ['reserve', 'confirm', 'refresh'])->middleware('throttle:production-emission')
+        ->name('invoices.production-emission');
+    Route::post('/invoices/{invoice}/electronic-statuses/sync', InvoiceOutgoingStatusController::class)
+        ->whereNumber('invoice')->name('invoices.sync-electronic-statuses');
+    Route::post('/invoices/{invoice}/electronic-emission/revalidate-cii', [InvoiceElectronicEmissionController::class, 'revalidate'])
+        ->middleware('throttle:cii-preparation-request')->name('invoices.revalidate-emission-cii');
 
     Route::post('/invoices/{invoice}/electronic-preparation/prepare-cii', InvoiceCiiPreparationRequestController::class)
         ->middleware('throttle:cii-preparation-request')
@@ -187,6 +214,9 @@ Route::middleware(['auth'])->group(function () {
     Route::post('/invoices/{invoice}/electronic-preparation/verify-destination', InvoiceDestinationVerificationController::class)
         ->middleware('throttle:invoice-destination')
         ->name('invoices.verify-destination');
+    Route::post('/invoices/{invoice}/electronic-preparation/verify-parties', InvoicePartyVerificationController::class)
+        ->middleware('throttle:invoice-destination')
+        ->name('invoices.verify-parties');
 
     Route::get(
         '/invoices/{invoice}/edit',
@@ -208,7 +238,7 @@ Route::middleware(['auth'])->group(function () {
         [InvoiceController::class, 'pdf']
     )->name('invoices.pdf');
 
-    Route::get(
+    Route::match(['get', 'post'],
         '/invoices/{invoice}/xml',
         [InvoiceController::class, 'xml']
     )->name('invoices.xml');
@@ -259,10 +289,30 @@ Route::middleware(['auth'])->group(function () {
         [SuperPdpController::class, 'index']
     )->name('electronic-invoicing.index');
 
+    Route::get('/facturation-electronique/e-reporting', [EReportingAssessmentController::class, 'show'])
+        ->name('electronic-invoicing.reporting.show');
+    Route::post('/facturation-electronique/e-reporting', [EReportingAssessmentController::class, 'assess'])
+        ->name('electronic-invoicing.reporting.assess');
+    Route::get('/facturation-electronique/e-reporting/periode', [EReportingAssessmentController::class, 'period'])
+        ->name('electronic-invoicing.reporting.period');
+    Route::get('/invoices/{invoice}/reporting-assessment', [EReportingAssessmentController::class, 'showInvoice'])
+        ->name('invoices.reporting-assessment');
+    Route::post('/invoices/{invoice}/reporting-assessment', [EReportingAssessmentController::class, 'saveInvoice'])
+        ->name('invoices.save-reporting-assessment');
+    Route::get('/invoices/{invoice}/reporting-assessment/payments/{payment}', [\App\Http\Controllers\PaymentReportingAllocationController::class, 'show'])
+        ->name('invoices.reporting-payment');
+    Route::post('/invoices/{invoice}/reporting-assessment/payments/{payment}', [\App\Http\Controllers\PaymentReportingAllocationController::class, 'save'])
+        ->name('invoices.save-reporting-payment');
+
     Route::post(
         '/facturation-electronique/connect',
         [SuperPdpController::class, 'connect']
     )->name('electronic-invoicing.connect');
+
+    Route::post(
+        '/facturation-electronique/renouveler',
+        [SuperPdpController::class, 'refreshConnection']
+    )->middleware('throttle:superpdp-oauth-refresh')->name('electronic-invoicing.refresh');
 
     Route::get(
         '/facturation-electronique/callback',
@@ -272,7 +322,7 @@ Route::middleware(['auth'])->group(function () {
     Route::post(
         '/facturation-electronique/synchroniser',
         [SuperPdpController::class, 'syncInvoices']
-    )->name('electronic-invoicing.sync');
+    )->middleware('throttle:6,1')->name('electronic-invoicing.sync');
 
     Route::post(
         '/facturation-electronique/disconnect',
@@ -299,6 +349,10 @@ Route::middleware(['auth'])->group(function () {
         '/factures-recues/{supplierInvoice}/xml',
         [SupplierInvoiceController::class, 'downloadXml']
     )->name('supplier-invoices.xml');
+
+    Route::post('/factures-recues/{supplierInvoice}/statuts', [SupplierInvoiceController::class, 'synchronizeEvents'])
+        ->middleware('throttle:6,1')
+        ->name('supplier-invoices.events.sync');
 
     Route::get(
         '/factures-recues/{supplierInvoice}/json',

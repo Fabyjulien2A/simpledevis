@@ -6,8 +6,9 @@ use App\Models\CreditNote;
 use App\Models\Invoice;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Brick\Math\BigDecimal;
+use Illuminate\Support\Facades\DB;
 
 class CreditNoteController extends Controller
 {
@@ -106,29 +107,33 @@ class CreditNoteController extends Controller
             abort(403);
         }
 
-        if ($creditNote->status !== 'issued') {
-            abort(422, 'Cet avoir ne peut pas être remboursé.');
-        }
+        return $creditNote->getConnection()->transaction(function () use ($creditNote) {
+            $invoice = $creditNote->invoice()->lockForUpdate()->firstOrFail();
+            $creditNote = $invoice->creditNotes()->whereKey($creditNote->id)->lockForUpdate()->firstOrFail();
+            abort_unless((int) $creditNote->user_id === (int) auth()->id()
+                && (int) $invoice->user_id === (int) auth()->id(), 403);
+            abort_unless($creditNote->isIssued(), 422, 'Cet avoir ne peut pas être remboursé.');
 
-        if ($creditNote->refunded_at !== null) {
-            return back()->with('error', 'Cet avoir est déjà marqué comme remboursé.');
-        }
+            if ($creditNote->refunded_at !== null) {
+                return back()->with('error', 'Cet avoir est déjà marqué comme remboursé.');
+            }
 
-        $creditNote->load('invoice');
+            $amountPaid = BigDecimal::zero();
+            foreach ($invoice->payments()->lazyById(200) as $payment) {
+                $amountPaid = $amountPaid->plus($payment->amount);
+            }
+            if (! $amountPaid->isPositive()) {
+                return back()->with('error', 'Aucun paiement à rembourser.');
+            }
 
-        $amountPaid = (float) $creditNote->invoice->payments()->sum('amount');
+            $creditNote->update([
+                'refunded_at' => now()->toDateString(),
+                'refunded_amount' => (string) BigDecimal::min($amountPaid, $creditNote->total_ttc)->toScale(2),
+                'refund_method' => 'autre',
+            ]);
 
-        if ($amountPaid <= 0) {
-            return back()->with('error', 'Aucun paiement à rembourser.');
-        }
-
-        $creditNote->update([
-            'refunded_at' => now()->toDateString(),
-            'refunded_amount' => min($amountPaid, (float) $creditNote->total_ttc),
-            'refund_method' => 'autre',
-        ]);
-
-        return back()->with('success', 'Remboursement enregistré avec succès.');
+            return back()->with('success', 'Remboursement enregistré avec succès.');
+        });
     }
 
     public function pdf(CreditNote $creditNote)

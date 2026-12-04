@@ -191,7 +191,7 @@
                 ?? $company->name
                 ?? auth()->user()->name;
 
-            $statusLabel = $supplierInvoice->statusLabel();
+            $trackingEvent = $supplierInvoice->latestSuperPdpTrackingEvent();
         @endphp
 
         {{-- En-tête --}}
@@ -271,10 +271,12 @@
                             </div>
                         @endif
 
-                        <div>
-                            <strong>Statut :</strong>
-                            {{ $statusLabel }}
-                        </div>
+                        @if($trackingEvent)
+                            <div>
+                                <strong>Dernier événement de suivi</strong>
+                                {{ $trackingEvent->label }}
+                            </div>
+                        @endif
 
                         <div>
                             <strong>Devise :</strong>
@@ -540,22 +542,19 @@
 
                 @foreach($supplierInvoice->events as $event)
 
-                    @php
-                        $eventLabel = match ($event->status) {
-                            'fr:202' => 'Facture reçue',
-                            'fr:203' => 'En traitement',
-                            'fr:204' => 'Facture acceptée',
-                            'fr:205' => 'Facture rejetée',
-                            default => $event->event_type
-                                ?: 'Événement SUPER PDP',
-                        };
-                    @endphp
+                    @php($presentation = $event->superPdpPresentation())
 
                     <div>
                         - {{ $event->event_date?->format('d/m/Y à H:i')
                             ?? 'Date inconnue' }}
                         :
-                        {{ $eventLabel }}
+                        {{ $presentation->label }} · {{ $presentation->categoryLabel() }}
+                        @if($presentation->code !== null && $presentation->code !== '')
+                            ({{ $presentation->code }})
+                        @endif
+                        @if($presentation->message !== null && trim($presentation->message) !== '')
+                            <div>Message SUPER PDP · {{ $presentation->message }}</div>
+                        @endif
                     </div>
 
                 @endforeach

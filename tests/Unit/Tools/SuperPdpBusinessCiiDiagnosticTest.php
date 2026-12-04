@@ -10,10 +10,11 @@ use App\Services\SuperPdp\SuperPdpInvoicePayloadBuilder;
 use App\Services\SuperPdp\SuperPdpInvoicePayloadValidator;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
+use Illuminate\Container\Container;
 use Illuminate\Database\Connection;
 use Illuminate\Database\ConnectionResolver;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Facade;
 use Illuminate\Translation\ArrayLoader;
 use Illuminate\Translation\Translator;
 use Illuminate\Validation\Factory;
@@ -22,13 +23,16 @@ use Saloon\Config;
 use SimpleDevis\Tools\SuperPdp\CiiDiagnostic;
 use SimpleDevis\Tools\SuperPdp\CiiProbeInput;
 use SimpleDevis\Tools\SuperPdp\CiiProbeStorage;
+use Tests\Support\StandaloneDiagnosticTestCase;
 
 require_once dirname(__DIR__, 3).'/tools/support/SuperPdpCiiDiagnostic.php';
 
+uses(StandaloneDiagnosticTestCase::class);
+
 beforeEach(function () {
-    $this->previousResolver = Model::getConnectionResolver();
-    $this->previousValidator = Validator::getFacadeRoot();
-    Validator::swap(new Factory(new Translator(new ArrayLoader, 'fr')));
+    $facadeApplication = new Container;
+    $facadeApplication->instance('validator', new Factory(new Translator(new ArrayLoader, 'fr')));
+    Facade::setFacadeApplication($facadeApplication);
     $connection = new Connection(static fn () => throw new RuntimeException('database_forbidden'));
     $connection->beforeExecuting(static fn () => throw new RuntimeException('database_forbidden'));
     $resolver = new ConnectionResolver(['offline' => $connection]);
@@ -53,8 +57,10 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    $this->previousResolver === null ? Model::unsetConnectionResolver() : Model::setConnectionResolver($this->previousResolver);
-    $this->previousValidator === null ? Validator::clearResolvedInstance('validator') : Validator::swap($this->previousValidator);
+    if (! isset($this->directory) || ! is_dir($this->directory)) {
+        return;
+    }
+
     foreach (glob($this->directory.'/*') as $run) {
         foreach (glob($run.'/*') as $file) {
             unlink($file);
